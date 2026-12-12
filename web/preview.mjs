@@ -1,17 +1,14 @@
 import {assemble, ASSEMBLY_TRIANGLES, BOUNDS_TOLERANCE, checkMesh, compareBounds, printerFit, surfaceArea} from './geometry.mjs';
-import {MAX_PREVIEW_BYTES, parseSTL, STLViewer, VIEWS} from './viewer.mjs';
-
-function element(tag, text, className) {
-  const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = text;
-  if (className) node.className = className;
-  return node;
-}
+import {COLORS, MATERIALS, MAX_PREVIEW_BYTES, parseSTL, STLViewer, VIEWS, VIEWER_KEY} from './viewer.mjs';
+import {el as element, icon, link} from './api.mjs';
 
 export function partLists(projects) {
   const lists = projects.map(p => p.artifacts.filter(a => /\.stl$/i.test(a.name)));
-  const shared = lists[0].find(a => lists.every(parts => parts.some(b => b.name === a.name)));
-  return lists.map(parts => ({parts, initial: shared ? parts.findIndex(a => a.name === shared.name) : 0}));
+  const match = key => lists[0].find(a => lists.every(parts => parts.some(b => key(b) === key(a))));
+  const exact = match(a => a.name);
+  const key = exact ? a => a.name : a => a.name.toLowerCase();
+  const shared = exact || match(key);
+  return lists.map(parts => ({parts, initial: shared ? parts.findIndex(a => key(a) === key(shared)) : 0}));
 }
 
 export async function loadMesh(project, part, signal) {
@@ -78,6 +75,7 @@ function describeMesh(panel, mesh, assembly, signal) {
     check.hidden=true;
   }, {signal});
   const row=element('div',undefined,'mesh-measures');
+  if (panel.comparing) geometry.append(element('strong',project.revision));
   row.append(element('span','Surface area · '+areaText),check);
   geometry.append(row,bounds,element('p','Declared · '+sizeText(project.dimensions_mm)+' mm'+tolerance,'muted'),result);
   if (assembly) geometry.append(element('p','All STL files in their original coordinates. Check that they share an origin.','muted'));
@@ -107,8 +105,11 @@ function printerControls(container, panels, signal) {
   fields.append(clear);
   const results=element('div');
   results.setAttribute('aria-live','polite');
-  details.append(element('summary','Printer fit'),element('p',
-    'Enter your usable build volume in mm. Compares axis-aligned bounds only, before supports or margins.','muted'),fields,results);
+  const summary=element('summary','Printer fit');
+  summary.prepend(icon('printer',16));
+  const hint=element('p','Enter your usable build volume in mm. Checks axis-aligned bounds before supports or margins. ','muted');
+  hint.append(link('Manage printers','/?view=printers'));
+  details.append(summary,hint,fields,results);
   container.append(details);
   function update() {
     const build=inputs.map(input=>input.valueAsNumber);
@@ -146,7 +147,7 @@ function printerControls(container, panels, signal) {
   return update;
 }
 
-function bindPart(panel, viewer, events, updateFit) {
+function bindPart(panel, viewer, events, update) {
   const {project, parts, canvas, status, select, geometry} = panel;
   let request;
   async function load() {
@@ -159,7 +160,8 @@ function bindPart(panel, viewer, events, updateFit) {
     viewer.setMesh(canvas, null);
     geometry.replaceChildren();
     panel.dimensions=null;
-    updateFit();
+    panel.loadFailed=false;
+    update();
     status.textContent = 'Loading ' + label + '…';
     try {
       const mesh = assembly ? await loadAssembly(project,parts,signal) : await loadMesh(project,part,signal);
@@ -169,9 +171,11 @@ function bindPart(panel, viewer, events, updateFit) {
       status.textContent = sizeText(mesh.dimensions)+' mm · '+mesh.triangles.length.toLocaleString()+' triangles · SHA-256 verified';
       describeMesh(panel,mesh,assembly,signal);
       panel.dimensions=mesh.dimensions;
-      updateFit();
+      update();
     } catch (error) {
-      if (!signal.aborted) status.textContent = 'Preview unavailable: ' + error.message;
+      if (signal.aborted) return;
+      panel.loadFailed=true;
+      status.textContent = 'Preview unavailable: ' + error.message;
     }
   }
   select.addEventListener('change', load, {signal: events});
@@ -179,88 +183,275 @@ function bindPart(panel, viewer, events, updateFit) {
   load();
 }
 
-function controls(container, viewer, signal) {
-  const bar = element('div', undefined, 'viewer-controls');
-  function button(label, action) {
-    const node = element('button', label);
-    node.type = 'button';
-    node.addEventListener('click', action, {signal});
-    bar.append(node);
-    return node;
+function action(label, glyph, run, text = '') {
+  const button = element('button', text, 'viewer-button');
+  button.type = 'button';
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  if (glyph) button.prepend(icon(glyph,17));
+  if (run) button.addEventListener('click', run);
+  return button;
+}
+
+function popover(host, trigger, body, signal) {
+  function show(open) {
+    body.hidden = !open;
+    trigger.setAttribute('aria-expanded', String(open));
   }
-  for (const name of Object.keys(VIEWS)) button(name, () => viewer.view(name));
-  const wire = button('Wireframe', () => {
-    viewer.wireframe = !viewer.wireframe;
-    wire.setAttribute('aria-pressed', String(viewer.wireframe));
+  body.tabIndex = -1; // Keep clicks on headings and padding within the popover.
+  show(false);
+  trigger.addEventListener('click', () => show(body.hidden));
+  host.append(trigger,body);
+  document.addEventListener('pointerdown', e => {
+    if (!host.contains(e.target)) show(false);
+  }, {signal});
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !body.hidden) {
+      e.preventDefault();
+      show(false);
+      trigger.focus();
+    }
+  }, {signal});
+  // A click on non-focusable content inside the menu can blur the trigger.
+  document.addEventListener('focusin', e => {
+    if (!host.contains(e.target)) show(false);
+  }, {signal});
+  return () => {
+    show(false);
+    trigger.focus();
+  };
+}
+
+function controls(container, stage, viewer, signal, update) {
+  const {preferences} = viewer;
+  function apply(key,value) {
+    preferences[key] = value;
+    try { localStorage.setItem(VIEWER_KEY, JSON.stringify(preferences)); } catch { /* Session only. */ }
     viewer.schedule();
-  });
-  wire.setAttribute('aria-pressed', 'false');
-  button('Rotate left', () => viewer.rotate(-0.4));
-  button('Rotate right', () => viewer.rotate(0.4));
-  button('Tilt', () => viewer.rotate(0, 0.3));
-  button('Zoom in', () => viewer.zoomBy(1.2));
-  button('Zoom out', () => viewer.zoomBy(1 / 1.2));
-  button('Reset view', () => viewer.reset());
+    update();
+  }
+  const cube = element('div',undefined,'view-cube');
+  for (const name of Object.keys(VIEWS)) {
+    const face = action(name, name==='Isometric' ? 'box' : null, () => viewer.view(name), name==='Isometric' ? '' : name);
+    face.classList.add('face-'+name);
+    cube.append(face);
+  }
+  viewer.onView = name => {
+    for (const face of cube.children) face.setAttribute('aria-pressed', String(face.title===name));
+  };
+  const bar = element('div',undefined,'viewer-controls');
+  bar.setAttribute('role','group');
+  bar.setAttribute('aria-label','View controls');
+  bar.append(action('Zoom out','minus', () => viewer.zoomBy(1/1.2)),
+    action('Zoom in','plus', () => viewer.zoomBy(1.2)),
+    action('Reset view','rotate-ccw', () => viewer.reset()));
+  for (const [key,title,glyph] of [['grid','Grid','grid-3x3'],['wireframe','Wireframe','boxes']]) {
+    const toggle = action(title,glyph, () => {
+      apply(key,!preferences[key]);
+      toggle.setAttribute('aria-pressed', String(preferences[key]));
+    });
+    toggle.setAttribute('aria-pressed', String(preferences[key]));
+    bar.append(toggle);
+  }
+  const appearance = element('div',undefined,'viewer-appearance');
+  const options = element('div',undefined,'viewer-options');
+  const swatches = element('div',undefined,'viewer-swatches');
+  for (const [name,rgb] of Object.entries(COLORS)) {
+    const button = action(name,'check', () => {
+      apply('color',name);
+      for (const item of swatches.children) item.setAttribute('aria-pressed', String(item===button));
+    });
+    button.style.backgroundColor = 'rgb('+rgb+')';
+    button.setAttribute('aria-pressed', String(preferences.color===name));
+    swatches.append(button);
+  }
+  const label = element('label','Material');
+  const select = element('select');
+  select.setAttribute('aria-label','Material');
+  for (const material of MATERIALS) select.append(element('option',material));
+  select.value = preferences.material;
+  select.addEventListener('change', () => apply('material',select.value));
+  label.append(select);
+  options.append(element('strong','Model color'),swatches,label);
+  popover(appearance,action('Appearance','palette'),options,signal);
+  bar.append(appearance);
   if (document.fullscreenEnabled) {
-    const full = button('Fullscreen', async () => {
+    const full = action('Fullscreen','maximize',async () => {
       try {
         if (document.fullscreenElement === container) await document.exitFullscreen();
         else await container.requestFullscreen();
       } catch {
-        full.textContent = 'Fullscreen unavailable';
+        full.title = 'Fullscreen unavailable';
         full.disabled = true;
       }
     });
     container.addEventListener('fullscreenchange', () => {
-      full.textContent = document.fullscreenElement === container ? 'Exit fullscreen' : 'Fullscreen';
+      const active = document.fullscreenElement === container;
+      full.title = active ? 'Exit fullscreen' : 'Fullscreen';
+      full.setAttribute('aria-label',full.title);
+      full.replaceChildren(icon(active ? 'minimize' : 'maximize',17));
+      viewer.schedule();
     }, {signal});
+    bar.append(full);
   }
-  container.append(bar);
+  stage.append(cube,bar);
+}
+
+function partsBar(panels, signal) {
+  const header = element('div',undefined,'mesh-parts');
+  const host = element('div',undefined,'parts-menu');
+  const choices = element('div',undefined,'parts-list');
+  const trigger = action('Parts','layers');
+  const close = popover(host,trigger,choices,signal);
+  header.append(host);
+  for (const panel of panels) {
+    const {project,parts,initial,select,comparing} = panel;
+    if (!parts.length) continue;
+    const label = element('label',comparing ? project.revision : undefined);
+    header.append(label);
+    select.setAttribute('aria-label', 'Part for ' + project.revision);
+    if (comparing) choices.append(element('strong',project.revision));
+    for (const part of parts) select.append(element('option',part.name));
+    if (parts.length>1) {
+      const all = element('option','Assembly (all parts)');
+      all.value = 'assembly';
+      select.append(all);
+    }
+    select.selectedIndex = initial;
+    select.disabled = parts.length===1;
+    label.append(select);
+    const list = element('div');
+    for (const option of select.options) {
+      const index = option.index;
+      const pick = action(option.text,'box',()=>{
+        if (select.selectedIndex !== index || panel.loadFailed) {
+          select.selectedIndex = index;
+          select.dispatchEvent(new Event('change'));
+        }
+        close();
+      },option.text);
+      if (parts[index]) pick.append(element('small',metric(Math.ceil(parts[index].bytes/1024))+' KiB'));
+      list.append(pick);
+    }
+    function mark() {
+      Array.from(list.children).forEach((item,i) => item.setAttribute('aria-pressed', String(select.selectedIndex===i)));
+    }
+    mark();
+    select.addEventListener('change',mark);
+    choices.append(list);
+  }
+  return header;
+}
+
+function comparisonControls(stage, panels, viewer, header) {
+  const switcher = element('div',undefined,'mesh-modes');
+  const delta = element('div',undefined,'mesh-delta');
+  const divider = element('div',undefined,'wipe-divider');
+  const slider = element('input');
+  slider.type = 'range';
+  slider.min = 0;
+  slider.max = 100;
+  slider.value = 50;
+  slider.setAttribute('aria-label','Comparison split');
+  slider.addEventListener('input',()=>stage.style.setProperty('--split',slider.value+'%'));
+  stage.append(divider,slider);
+  header.append(switcher);
+  const update = () => {
+    const [a,b] = panels;
+    const ready = Boolean(a.dimensions && b.dimensions);
+    if (!ready) viewer.mode = 'split';
+    stage.dataset.mode = viewer.mode;
+    divider.hidden = slider.hidden = viewer.mode!=='wipe';
+    for (const button of switcher.children) {
+      button.disabled = !ready && button.title!=='Split';
+      button.setAttribute('aria-pressed', String(button.title.toLowerCase()===viewer.mode));
+    }
+    delta.replaceChildren();
+    delta.hidden = !ready;
+    const {color} = viewer.preferences;
+    const other = color==='Amber' ? 'Sky' : 'Amber';
+    for (const [index,panel] of panels.entries()) {
+      const dot = panel.caption.querySelector('.revision-dot');
+      dot.hidden = viewer.mode!=='overlay';
+      dot.style.backgroundColor = 'rgb('+COLORS[index ? other : color]+')';
+    }
+    if (!ready) return;
+    delta.append(element('span','STL change · mm'));
+    b.dimensions.forEach((size,i) => {
+      const change = size - a.dimensions[i];
+      const tag = element('strong','XYZ'[i]+' '+(change>0 ? '+' : '')+metric(change));
+      if (change) tag.classList.add('axis-change');
+      delta.append(tag);
+    });
+  };
+  for (const [name,glyph] of [['Split','columns-2'],['Wipe','square-split-horizontal'],['Overlay','blend']]) {
+    switcher.append(action(name,glyph, () => {
+      viewer.mode = name.toLowerCase();
+      update();
+      viewer.schedule();
+    },name));
+  }
+  return {delta,update};
 }
 
 export function renderPreview(container, projects) {
   const events = new AbortController();
-  const comparing = projects.length === 2;
+  const {signal} = events;
+  const comparing = projects.length===2;
   container.classList.add('mesh-preview');
-  const panes = element('div', undefined, 'mesh-panes');
-  container.replaceChildren(element('div', comparing ? 'STL PREVIEW · LINKED VIEWS' : 'STL PREVIEW', 'eyebrow'), panes);
-  const panels = partLists(projects).map(({parts, initial}, index) => {
+  const stage = element('div',undefined,'mesh-stage');
+  const captions = element('div',undefined,'mesh-captions');
+  const analysis = element('details',undefined,'mesh-analysis');
+  const summary = element('summary','Geometry analysis');
+  summary.prepend(icon('scan-line',16));
+  analysis.append(summary);
+  const panels = partLists(projects).map(({parts,initial},index) => {
     const project = projects[index];
-    const pane = element('div', undefined, 'mesh-pane');
-    panes.append(pane);
-    const label = element('label', comparing ? project.revision : 'Part');
     const select = element('select');
-    if (parts.length) {
-      select.setAttribute('aria-label', 'Part for ' + project.revision);
-      for (const part of parts) select.append(element('option', part.name));
-      if (parts.length>1) {
-        const all=element('option','Assembly (all parts)');
-        all.value='assembly';
-        select.append(all);
-      }
-      select.selectedIndex = initial;
-      select.disabled = parts.length === 1;
-      label.append(select);
-    }
+    const pane = element('div',undefined,'model-window');
     const canvas = element('canvas');
     canvas.hidden = true;
     canvas.tabIndex = 0;
-    canvas.setAttribute('role', 'img');
-    const status = element('p', 'No STL supplied for this revision.', 'muted');
-    status.setAttribute('role', 'status');
-    if (parts.length || comparing) pane.append(label);
-    const geometry=element('div',undefined,'mesh-geometry');
-    pane.append(canvas, status, geometry);
-    return {project, parts, canvas, status, select, geometry};
+    canvas.setAttribute('role','img');
+    pane.append(canvas,icon('box',42));
+    stage.append(pane);
+    const status = element('p','No STL supplied for this revision.');
+    status.setAttribute('role','status');
+    const caption = element('div',undefined,'mesh-pane');
+    if (comparing) {
+      const dot = element('span',undefined,'revision-dot');
+      dot.hidden = true;
+      caption.append(dot,element('strong',project.revision));
+    }
+    caption.append(status);
+    captions.append(caption);
+    const geometry = element('div',undefined,'mesh-geometry');
+    analysis.append(geometry);
+    return {project,parts,initial,select,canvas,status,geometry,caption,comparing};
   });
   const active = panels.filter(p => p.parts.length);
-  if (!active.length) return () => events.abort();
-  const viewer = new STLViewer(active.map(p => p.canvas));
-  controls(container, viewer, events.signal);
-  const hint = comparing ? 'When both parts are loaded, they share a scale and are centered separately. ' : '';
-  container.append(element('p', hint + 'Drag or use arrow keys to rotate · Home resets. Coordinates assume mm. Preview only.', 'viewer-help'));
-  const updateFit=printerControls(container,active,events.signal);
-  for (const panel of active) bindPart(panel, viewer, events.signal, updateFit);
+  if (!active.length) {
+    stage.classList.add('no-model');
+    container.replaceChildren(stage,captions);
+    return () => events.abort();
+  }
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(VIEWER_KEY)); } catch { /* Safe defaults. */ }
+  const viewer = new STLViewer(active.map(p => p.canvas),saved,56);
+  const header = partsBar(panels,signal);
+  container.replaceChildren(header,stage,captions);
+  const comparison = comparing ? comparisonControls(stage,panels,viewer,header) : null;
+  if (comparison) container.append(comparison.delta);
+  const hint = comparing ? 'When both models load, they share a scale and are centered separately. ' : '';
+  container.append(element('p', hint + 'Drag or use arrow keys to rotate · Home to reset · STL units assumed mm.', 'viewer-help'),analysis);
+  const fit = printerControls(container,active,signal);
+  function update() {
+    fit();
+    comparison?.update();
+    analysis.hidden = !active.some(panel => panel.dimensions);
+  }
+  controls(container,stage,viewer,signal,update);
+  for (const panel of active) bindPart(panel,viewer,signal,update);
   return () => {
     events.abort();
     viewer.destroy();

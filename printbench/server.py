@@ -22,6 +22,16 @@ STATIC = {'/':('index.html','text/html; charset=utf-8'),
           '/library.mjs':('library.mjs','text/javascript; charset=utf-8'),
           '/detail.mjs':('detail.mjs','text/javascript; charset=utf-8'),
           '/geometry.mjs':('geometry.mjs','text/javascript; charset=utf-8'),
+          '/icons.mjs':('icons.mjs','text/javascript; charset=utf-8'),
+          '/journal-data.mjs':('journal-data.mjs','text/javascript; charset=utf-8'),
+          '/journal.mjs':('journal.mjs','text/javascript; charset=utf-8'),
+          '/tools.mjs':('tools.mjs','text/javascript; charset=utf-8'),
+          '/archive.mjs':('archive.mjs','text/javascript; charset=utf-8'),
+          '/detail.css':('detail.css','text/css; charset=utf-8'),
+          '/tools.css':('tools.css','text/css; charset=utf-8'),
+          '/inter.woff2':('inter.woff2','font/woff2'),
+          '/licenses.txt':('licenses.txt','text/plain; charset=utf-8'),
+          '/logo.svg':('logo.svg','image/svg+xml'),
           '/style.css':('style.css','text/css; charset=utf-8')}
 
 

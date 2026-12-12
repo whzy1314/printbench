@@ -114,17 +114,31 @@ Artifacts must be regular files with safe basenames (letters, digits, dots, unde
 
 CLI successes are JSON on stdout; validation/filesystem failures are JSON on stderr with a nonzero exit. New content needs a new revision ID. If a write fails or is interrupted, check the exact revision with `get` before retrying; the commit may already be visible. Do not edit manifests or turn an existing revision into a different one.
 
+## Explore the workspace
+
+Start in **All projects**. Switch between grid and list, star a project, or download the current revision ZIP directly from its card. **Dashboard** summarizes current projects. **Collections** groups them by tag. **Recently updated** shows the twelve latest projects.
+
+Press **/** to focus search or **⌘K** (**Ctrl+K** on Windows and Linux) to find a project or jump to a workspace section. Use the arrow keys and Enter to choose a result. On narrow screens, the menu button opens navigation.
+
+**Settings** controls light, dark or system appearance and the library view. The viewer remembers grid, wireframe, material and color choices. **Printers** saves named build volumes for the viewer's **Printer fit** check. Editing the volume in the viewer can create a custom volume. Profiles never connect to a printer.
+
+Preferences, saved filters, stars and printer profiles use local browser storage for this origin. The UI works without a CDN or a build step. Local Inter and Lucide assets ship with their [licenses](web/licenses.txt).
+
 ## Find a project
 
 The library searches current project names, IDs, revision IDs, tags, requirements and notes. Every word must match somewhere in the project. Combine the tag and published check filters with **Needs testing**, **Favorites** or sorting. Recent activity uses the later file modification time of the current revision manifest and its latest print report. Restoring files without preserving timestamps may reorder projects.
 
-Include an optional `"tags": ["functional", "electronics"]` in a publish spec. A revision accepts up to 24 unique tags using the project ID format. Publish a new revision to change them. Stars and printer dimensions are stored only in the current browser for this origin.
+Include an optional `"tags": ["functional", "electronics"]` in a publish spec. A revision accepts up to 24 unique tags using the project ID format. Publish a new revision to change them. The **Filters** dialog lets you save one filter combination (including search text and sort order) and load it again. You can also bookmark the URL. Remove an individual filter using its chip or choose **Clear filters**.
+
+**Needs testing** includes projects with any incomplete or failed check. For this summary, the latest recorded print on the current revision takes precedence over its published physical check. An unreadable latest report counts as incomplete. Filters labeled **Published** always use the original revision evidence.
 
 A supplied PNG or JPEG takes priority. Otherwise, as a card comes into view the browser verifies and draws an isometric thumbnail of the first STL within the preview size limit. A failed preview leaves the project accessible. `GET /api/catalog?q=hinge` returns compact summaries and warnings. A damaged manifest can be skipped without losing the other cards. The original `list` command and `/api/projects` still return full current manifests and fail on unreadable entries.
 
 ## Inspect parts and compare revisions
 
-Open a project and choose an STL from **Part**. Use the preset views, drag or press the arrow keys to orbit, and press Home to reset. The grid shows millimetres at the current zoom. Wireframe also shows rear edges. Fullscreen appears in supported browsers. Preview verification requires HTTPS or a secure local context such as localhost. Files, notes and reports remain accessible while the preview loads.
+Open a project to see **Overview**. **Files** has individual downloads, hashes and source paths. **Revisions** shows the timeline and comparison links. **Validation** opens geometry analysis alongside published check evidence. Each tab has a shareable URL.
+
+Choose an STL with the part selector or open **Parts**. Use the preset views, drag or press the arrow keys to orbit, and press Home to reset. The grid shows millimetres at the current zoom. Wireframe also shows rear edges. Fullscreen appears in supported browsers. Preview verification requires HTTPS or a secure local context such as localhost. Files, notes and reports remain accessible while the preview loads.
 
 Choose **Assembly (all parts)** to preview STLs together at their original coordinates. Files must share an origin. The 20 MiB and 50,000 triangle limits apply to the entire assembly. An unreadable part stops the assembly preview.
 
@@ -132,13 +146,19 @@ The viewer reports surface area and measured bounds in assumed millimetres. It c
 
 **Download revision ZIP** exports the exact manifest and every listed revision artifact, including recorded source paths, at `/api/projects/ID/revisions/REV/archive.zip`. Print reports and their attachments remain separate. The server checks all sizes and hashes before sending the ZIP. Allow approximately 258 MiB of temporary disk per simultaneous export. Each server accepts two at a time and closes stalled transfers after a 10-second socket write timeout. The Helm chart mounts a 600 MiB temporary volume at `/tmp`.
 
-With two or more published revisions, choose **Compare revisions**. The selected revision is on the right. Change either revision or swap them. The two panes start on the first shared STL filename when possible. Select parts independently and rotate or zoom either view to inspect both at the same scale. Parts are centered individually, so their relative assembly positions are not shown.
+With two or more published revisions, choose **Compare revisions**. Use **From** and **To** to select the pair, or swap the order. **Split** shows both views. Once both models load, **Wipe** lets you drag a divider, and **Overlay** superimposes them in two colors. The STL deltas show changes in measured bounds along each axis. The two panes start on the first shared STL filename when possible. Select parts independently and rotate or zoom either view to inspect both at the same scale. Parts are centered individually, so their relative assembly positions are not shown.
 
 The comparison highlights changes to declared dimensions, requirements, notes, check results and evidence. Files match by exact name and are compared by recorded SHA-256. Renames appear as a removal and an addition. The comparison does not infer geometric equivalence. Each revision's physical reports appear below the file comparison.
 
+## Inspect an exported project
+
+Open **Import project** and drop a PrintBench revision ZIP or select **Choose ZIP**. The browser checks the flat, uncompressed export format, ZIP checksums and artifact SHA-256 values against the included manifest. It can preview a supported STL and prepare a publication spec. These checks establish consistency with the manifest. Verify the source separately before extracting files. Files stay on the device. Review the spec and use the displayed CLI command with your own paths and write access to publish.
+
 ## Record physical print attempts
 
-Use the CLI to append a report to any visible revision. The read-only browser shows 20 reports at a time, newest first. Choose **Load older reports** to continue. A damaged report appears under its ID as unreadable alongside healthy reports. Each report has its own ID and UTC recording time. Appending a report changes the project ETag while preserving the current revision, all revision manifests and their published physical checks.
+**Print history** in the sidebar scans projects and their revisions in batches. Use **Load more reports** to continue. The success rate includes only readable reports loaded so far. Choose **Compare** on two reports to see photos, settings and feedback side by side.
+
+Use the CLI to append a report to any visible revision. The project's **Print history** tab shows 20 reports at a time, newest first. Choose **Load older reports** to continue. A damaged report appears under its ID as unreadable alongside healthy reports. Each report has its own ID and UTC recording time. Appending a report changes the project ETag while preserving the current revision, all revision manifests and their published physical checks.
 
 For a disposable library created with the synthetic example above, run:
 

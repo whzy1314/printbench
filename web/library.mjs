@@ -1,13 +1,17 @@
-import {app, el, link, enc, projectURL, fileURL, api, statuses, heading} from './api.mjs';
+import {app, el, link, enc, projectURL, fileURL, api, icon, toast, remember, preference} from './api.mjs';
 import {loadMesh} from './preview.mjs';
-import {projectTriangles, paintTriangles, VIEWS} from './viewer.mjs';
+import {projectTriangles, paintTriangles, VIEWS, COLORS} from './viewer.mjs';
 
 const favoritesKey='printbench.favorites.v1';
 
-function needsTesting(p) {
+function checkState(p) {
   const physical=p.latest_attempt ? p.latest_attempt.result : p.status.physical;
-  return [physical,p.status.mesh,p.status.slicer].some(value=>value!=='passed');
+  const checks=[physical,p.status.mesh,p.status.slicer];
+  if(checks.includes('failed')) return 'failed';
+  return checks.every(value=>value==='passed')?'passed':'pending';
 }
+
+const needsTesting=p=>checkState(p)!=='passed';
 
 // Only download STL bytes for visible cards. Keep at most two previews in flight.
 function thumbnailQueue() {
@@ -39,16 +43,18 @@ function thumbnailQueue() {
     canvas.height=420;
     canvas.setAttribute('role','img');
     canvas.setAttribute('aria-label','Isometric preview of '+p.stl.name);
-    const args=[mesh,...VIEWS.Isometric,1.12,canvas.width,canvas.height];
+    const colors=[COLORS.Jade,COLORS.Sky,COLORS.Iris,COLORS.Amber,COLORS.Rose];
+    const color=colors[Array.from(p.id).reduce((sum,c)=>sum+c.charCodeAt(0),0)%colors.length];
+    const args=[mesh,...VIEWS.Isometric,1.22,canvas.width,canvas.height];
     const triangles=projectTriangles(...args);
     const ctx=canvas.getContext('2d');
-    if(triangles.length) paintTriangles(ctx,triangles);
-    else paintTriangles(ctx,projectTriangles(...args,undefined,true),true);
+    if(triangles.length) paintTriangles(ctx,triangles,false,color);
+    else paintTriangles(ctx,projectTriangles(...args,undefined,true),true,color);
     node.replaceChildren(canvas,el('span',p.stl.name,'part-caption'));
   }
   return (node,p)=>{
     if(!p.stl) {
-      node.textContent=p.part_count?'Preview exceeds size limit':'No STL supplied';
+      node.replaceChildren(icon('file-box',38),el('span',p.part_count?'Preview exceeds size limit':'No STL supplied'));
       return;
     }
     node.textContent='Loading preview…';
@@ -57,7 +63,7 @@ function thumbnailQueue() {
   };
 }
 
-function projectCard(p, favorites, toggle, enqueue) {
+function projectCard(p,favorites,toggle,enqueue){
   const card=el('article',undefined,'project-card');
   const open=link('',projectURL(p.id),'card-open');
   const cover=el('div',undefined,'cover');
@@ -70,122 +76,265 @@ function projectCard(p, favorites, toggle, enqueue) {
     cover.append(img);
   } else enqueue(cover,p);
   const star=el('button',undefined,'star');
-  star.type='button';
-  star.setAttribute('aria-label','Favorite '+p.name);
-  function update(){
-    const selected=favorites.has(p.id);
-    star.setAttribute('aria-pressed',String(selected));
-    star.textContent=selected?'★':'☆';
-  }
+  star.title='Favorite '+p.name;
+  star.setAttribute('aria-label',star.title);
+  star.append(icon('star',17));
+  function update(){ star.setAttribute('aria-pressed',String(favorites.has(p.id))); }
   update();
-  star.addEventListener('click',()=>{ toggle(p.id); update(); });
+  star.onclick=()=>{ toggle(p.id); update(); };
+  const download=link('','/api/projects/'+enc(p.id)+'/revisions/'+enc(p.revision)+'/archive.zip','quick-download');
+  download.title='Download '+p.name+' ZIP';
+  download.setAttribute('aria-label',download.title);
+  download.download=p.id+'-'+p.revision+'.zip';
+  download.append(icon('download',16));
   const body=el('div',undefined,'card-body');
-  body.append(el('p',p.id+' / '+p.revision,'eyebrow'),el('h3',p.name),
-    el('p',p.dimensions_mm.join(' × ')+' mm','muted'));
+  const title=el('div',undefined,'card-title');
+  title.append(el('h3',p.name),el('span',p.revision,'revision-label'));
+  title.title=p.id+' / '+p.revision;
+  const dimensions=el('p',p.dimensions_mm.join(' × ')+' mm · '+p.part_count+' part'+(p.part_count===1?'':'s'),'muted');
+  const bottom=el('div',undefined,'card-bottom');
+  const state=checkState(p);
+  const [label,glyph]={
+    failed:['Failed check','circle-x'],
+    pending:['Needs testing','circle-dashed'],
+    passed:['Checks passed','circle-check']
+  }[state];
+  const tag=el('span',label,'check-summary '+state);
+  tag.prepend(icon(glyph,15));
+  tag.title=['mesh','slicer','physical'].map(key=>key+' · '+p.status[key]).join(', ');
+  if(p.latest_attempt){
+    const latest='Latest print · '+(p.latest_attempt.result||'unavailable');
+    tag.title+=' · '+latest;
+    dimensions.append(el('span',latest,'latest-print'));
+  }
+  tag.setAttribute('aria-label',label+'. '+tag.title);
+  const date=el('time',new Date(p.updated_at).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'}));
+  date.dateTime=p.updated_at;
+  bottom.append(tag,date);
+  body.append(title,dimensions);
   if(p.tags.length){
     const tags=el('div',undefined,'tags');
-    for(const tag of p.tags) tags.append(el('span','#'+tag));
+    tags.title=p.tags.map(t=>'#'+t).join(' ');
+    for(const name of p.tags.slice(0,2)) tags.append(el('span','#'+name));
+    if(p.tags.length>2) tags.append(el('span','+'+(p.tags.length-2)));
     body.append(tags);
   }
-  body.append(statuses(p));
-  if(p.latest_attempt) body.append(el('p','Latest print · '+(p.latest_attempt.result||'unavailable'),'muted'));
-  const bottom=el('div',undefined,'card-bottom');
-  const date=el('time',new Date(p.updated_at).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'}),'muted');
-  date.dateTime=p.updated_at;
-  bottom.append(el('span','Open project →','card-action'), date);
   body.append(bottom);
   open.append(cover,body);
-  card.append(open,star);
+  card.append(open,download,star);
   return card;
 }
 
-export async function library(params) {
-  const catalog=await api('/api/catalog');
-  app.replaceChildren();
-  heading('YOUR MAKER WORKSPACE','Project library','Browse revisions, inspect parts and track physical prints.');
-  const controls=el('section',undefined,'filters');
-  const toolbar=el('div',undefined,'search-bar'), filters=el('div',undefined,'filter-row');
-  const search=el('input');
-  search.type='search';
+function showCollections(projects){
+  const counts=new Map();
+  for(const p of projects) for(const tag of p.tags) counts.set(tag,(counts.get(tag)||0)+1);
+  const list=el('div',undefined,'collection-list');
+  for(const [tag,n] of [...counts].sort(([a],[b])=>a.localeCompare(b))){
+    const item=link('','/?tag='+enc(tag),'panel');
+    item.append(icon('folder-closed',27),el('h2','#'+tag),el('span',total(n),'muted'));
+    list.append(item);
+  }
+  if(!counts.size) list.append(empty('No collections yet','Add tags when publishing a revision to group related projects.'));
+  app.append(list);
+}
+
+function dashboard(projects,favorites){
+  const stats=el('div',undefined,'dashboard-stats');
+  for(const [name,glyph,href,count] of [
+    ['All projects','boxes','/',projects.length],
+    ['Favorites','star','/?favorites=1',projects.filter(p=>favorites.has(p.id)).length],
+    ['Needs testing','flask-conical','/?needs=1',projects.filter(needsTesting).length],
+    ['Checks passed','circle-check','/?ready=1',projects.filter(p=>!needsTesting(p)).length]
+  ]){
+    const item=link('',href,'panel');
+    item.append(icon(glyph,20),el('span',name),el('strong',count));
+    stats.append(item);
+  }
+  return stats;
+}
+
+function total(n){ return n+' project'+(n===1?'':'s'); }
+
+function empty(title,description){
+  const node=el('div',undefined,'empty-library panel');
+  node.append(icon('package-open',36),el('h2',title),el('p',description,'muted'));
+  return node;
+}
+
+function favoritesSet(){
+  try{
+    const stored=JSON.parse(localStorage.getItem(favoritesKey)||'[]');
+    if(Array.isArray(stored)) return new Set(stored);
+  }catch { /* A malformed preference must not block the library. */ }
+  return new Set();
+}
+
+export async function library(params){
+  const search=document.querySelector('input[name=q]');
   const limitQuery=value=>Array.from(value).slice(0,256).join('');
-  search.setAttribute('aria-label','Search projects');
-  search.placeholder='Search projects, tags, requirements and notes';
-  search.value=limitQuery(params.get('q')||'');
-  const choices={};
-  function menu(key,title,options,container=filters){
-    const select=el('select');
-    select.setAttribute('aria-label',title);
-    for(const [value,text] of options){
-      const option=el('option',text);
-      option.value=value;
-      select.append(option);
-    }
-    select.value=params.get(key)||'';
-    if(select.selectedIndex<0) select.selectedIndex=0;
-    select.addEventListener('change',render);
-    container.append(select);
-    choices[key]=select;
-  }
-  toolbar.append(search);
-  menu('sort','Sort projects',[['','Recently updated'],['name','Name A–Z'],['oldest','Oldest first']],toolbar);
-  const tagSet=new Set(catalog.projects.flatMap(p=>p.tags));
-  // Historical revisions and saved links may name a tag no current project has.
-  const selectedTag=params.get('tag')||'';
-  if(/^[a-z0-9][a-z0-9-]{0,63}$/.test(selectedTag)) tagSet.add(selectedTag);
-  const tags=[...tagSet].sort();
-  menu('tag','Filter by tag',[['','All tags'],...tags.map(tag=>[tag,'#'+tag])]);
-  const checks=['mesh','slicer','physical'];
-  for(const key of checks){
-    const title=key[0].toUpperCase()+key.slice(1);
-    menu(key,'Published '+key+' status',[['',title+' · all'],
-      ...['passed','failed','not-tested','unknown'].map(value=>[value,title+' · '+value])]);
-  }
-  const flags={};
-  for(const [key,text] of [['needs','Needs testing'],['favorites','★ Favorites']]){
-    const button=el('button',text);
-    button.type='button';
-    button.setAttribute('aria-pressed',String(params.get(key)==='1'));
-    button.addEventListener('click',()=>{
-      button.setAttribute('aria-pressed',String(!enabled(key)));
-      render();
-    });
-    flags[key]=button;
-    filters.append(button);
-  }
-  function enabled(key){ return flags[key].getAttribute('aria-pressed')==='true'; }
-  const clear=el('button','Clear filters','clear');
-  clear.type='button';
-  clear.addEventListener('click',()=>{
-    search.value='';
-    for(const select of Object.values(choices)) select.selectedIndex=0;
-    for(const button of Object.values(flags)) button.setAttribute('aria-pressed','false');
-    find();
-  });
-  filters.append(clear);
-  controls.append(toolbar,filters);
-  const summary=el('div',undefined,'section-bar');
-  const count=el('h2'), message=el('span',undefined,'muted');
-  summary.append(count,message);
+  if(!search.value) search.value=limitQuery(params.get('q')||'');
+  const catalog=await api('/api/catalog');
+  const view=params.get('view');
+  const favorites=favoritesSet();
+  const enqueue=thumbnailQueue();
+  const title=el('h1','Project library');
   const warning=el('div',undefined,'catalog-warnings');
-  const grid=el('div',undefined,'library');
-  app.append(controls,warning,summary,grid);
   function showWarnings(issues){
     warning.replaceChildren(...issues.map(issue=>el('p',issue)));
   }
-  const favorites=new Set();
-  try{
-    const stored=JSON.parse(localStorage.getItem(favoritesKey)||'[]');
-    if(Array.isArray(stored)) for(const id of stored) favorites.add(id);
-  } catch { /* Private browsing may disable storage. */ }
+  showWarnings(catalog.warnings);
+  const grid=el('div',undefined,'library');
+  const cards=new Map();
+  let summary;
   function toggle(id){
     if(favorites.has(id)) favorites.delete(id);
     else favorites.add(id);
     try { localStorage.setItem(favoritesKey,JSON.stringify([...favorites])); }
-    catch { message.textContent='Favorites will last until this page closes.'; }
-    if(enabled('favorites')) render();
+    catch { toast('Favorites will last until this page closes.'); }
+    if(view==='dashboard'){
+      const next=dashboard(catalog.projects,favorites);
+      summary.replaceWith(next);
+      summary=next;
+    }else if(view!=='recent'&&enabled('favorites')) render();
   }
-  const enqueue=thumbnailQueue();
-  const cards=new Map();
+  function draw(projects){
+    const nodes=projects.map(p=>{
+      const key=JSON.stringify(p);
+      if(!cards.has(key)) cards.set(key,projectCard(p,favorites,toggle,enqueue));
+      return cards.get(key);
+    });
+    if(!nodes.length){
+      if(catalog.projects.length){
+        nodes.push(empty('No projects match these filters.','Try another search or clear the active filters.'));
+      }else if(catalog.warnings.length){
+        nodes.push(empty('No readable projects','Check the library warnings before publishing new revisions.'));
+      }else{
+        const welcome=empty('No projects yet','Publish your first revision with the CLI or prepare a project from a PrintBench ZIP.');
+        const inspect=link('Inspect a project ZIP','/?view=import','button primary');
+        inspect.prepend(icon('file-archive',16));
+        welcome.append(inspect);
+        nodes.push(welcome);
+      }
+    }
+    grid.replaceChildren(...nodes);
+  }
+  app.replaceChildren(title,warning);
+  if(view==='collections'){
+    title.textContent='Collections';
+    showCollections(catalog.projects);
+    return;
+  }
+  const recent=(a,b)=>b.updated_at.localeCompare(a.updated_at);
+  if(view==='dashboard'||view==='recent'){
+    title.textContent=view==='dashboard'?'Dashboard':'Recently updated';
+    if(view==='dashboard'){
+      summary=dashboard(catalog.projects,favorites);
+      app.append(summary);
+    }
+    const bar=el('div',undefined,'recent-heading');
+    bar.append(view==='dashboard'?el('h2','Recently updated'):el('p','Last 12 projects by revision or print activity','muted'),
+      link('View all projects','/'));
+    app.append(bar,grid);
+    draw(catalog.projects.sort(recent).slice(0,view==='dashboard'?6:12));
+    return;
+  }
+
+  const controls=el('div',undefined,'library-actions');
+  const count=el('span',undefined,'library-count');
+  count.setAttribute('role','status');
+  const heading=el('div',undefined,'library-heading');
+  heading.append(title,count,controls);
+  app.prepend(heading);
+  const filters=el('dialog',undefined,'filters');
+  filters.setAttribute('aria-label','Project filters');
+  const close=el('button','Done','primary');
+  close.onclick=()=>filters.close();
+  const open=el('button','Filters');
+  open.prepend(icon('sliders-horizontal',16));
+  open.onclick=()=>filters.showModal();
+  filters.append(el('h2','Filter projects'));
+  const choices={};
+  function menu(key,label,options,container=filters){
+    const select=el('select');
+    select.setAttribute('aria-label',label);
+    for(const [value,text] of options) select.add(new Option(text,value));
+    select.value=params.get(key)||'';
+    if(select.selectedIndex<0) select.selectedIndex=0;
+    select.onchange=render;
+    if(container===filters){
+      const field=el('label',label);
+      field.append(select);
+      container.append(field);
+    }else container.append(select);
+    choices[key]=select;
+  }
+  menu('sort','Sort projects',[['','Recently updated'],['name','Name A–Z'],['oldest','Oldest first']],controls);
+  const tags=new Set(catalog.projects.flatMap(p=>p.tags));
+  // A bookmarked historical tag may have no matches on current revisions.
+  const selectedTag=params.get('tag')||'';
+  if(/^[a-z0-9][a-z0-9-]{0,63}$/.test(selectedTag)) tags.add(selectedTag);
+  menu('tag','Filter by tag',[['','All tags'],...[...tags].sort().map(tag=>[tag,'#'+tag])]);
+  const checks=['mesh','slicer','physical'];
+  for(const key of checks){
+    menu(key,'Published '+key+' status',[['','Any status'],
+      ...['passed','failed','not-tested','unknown'].map(value=>[value,value])]);
+  }
+  const flags={};
+  const enabled=key=>flags[key].getAttribute('aria-pressed')==='true';
+  const buttons=el('div',undefined,'flag-buttons');
+  for(const [key,text] of [['favorites','Favorites'],['needs','Needs testing'],['ready','Checks passed']]){
+    const button=el('button',text);
+    button.setAttribute('aria-pressed',String(params.get(key)==='1'));
+    button.onclick=()=>{
+      button.setAttribute('aria-pressed',String(!enabled(key)));
+      if(key!=='favorites') flags[key==='needs'?'ready':'needs'].setAttribute('aria-pressed','false');
+      render();
+    };
+    flags[key]=button;
+    buttons.append(button);
+  }
+
+  const save=el('button','Save filters');
+  const restore=el('button','Load saved');
+  const saved=()=>preference('filters','');
+  restore.disabled=!saved();
+  save.onclick=()=>{
+    const stored=remember('filters',location.search||'?');
+    restore.disabled=!saved();
+    filters.close();
+    if(stored) toast('Filters saved on this device');
+  };
+  restore.onclick=()=>{ location.href='/?'+new URLSearchParams(saved()); };
+  const footer=el('div',undefined,'filter-footer');
+  footer.append(save,restore,close);
+  filters.append(buttons,footer);
+  const switcher=el('div',undefined,'view-switch');
+  function changeView(name){
+    grid.classList.toggle('list-view',name==='list');
+    for(const button of switcher.children) button.setAttribute('aria-pressed',String(button.value===name));
+  }
+  for(const [value,glyph] of [['grid','layout-grid'],['list','list']]){
+    const button=el('button');
+    button.value=value;
+    button.title=value==='grid'?'Grid view':'List view';
+    button.setAttribute('aria-label',button.title);
+    button.append(icon(glyph,17));
+    button.onclick=()=>{ changeView(value); remember('view',value); };
+    switcher.append(button);
+  }
+  changeView(preference('view','grid')==='list'?'list':'grid');
+  controls.append(open,switcher);
+  const active=el('div',undefined,'active-filters');
+  const clear=el('button','Clear filters','clear');
+  clear.onclick=()=>{
+    search.value='';
+    for(const select of Object.values(choices)) select.selectedIndex=0;
+    for(const button of Object.values(flags)) button.setAttribute('aria-pressed','false');
+    find();
+  };
+  const message=el('span',undefined,'search-status');
+  message.setAttribute('role','status');
+  app.append(filters,active,message,grid);
   let projects=catalog.projects;
   function render(){
     const state=new URLSearchParams();
@@ -193,29 +342,44 @@ export async function library(params) {
     for(const [key,select] of Object.entries(choices)) if(select.value) state.set(key,select.value);
     for(const key of Object.keys(flags)) if(enabled(key)) state.set(key,'1');
     history.replaceState(null,'',state.size?'/?'+state:'/');
-    clear.hidden=!state.size;
+    const current=enabled('favorites')?'favorites':enabled('needs')?'needs':'library';
+    for(const a of document.querySelectorAll('[data-page]')){
+      if(a.dataset.page===current) a.setAttribute('aria-current','page');
+      else a.removeAttribute('aria-current');
+    }
+    title.textContent=enabled('favorites')?'Favorites':enabled('needs')?'Needs testing':'Project library';
+    document.title=title.textContent+' · PrintBench';
+    active.replaceChildren();
+    for(const [key,value] of state){
+      const label=key==='q'?value:flags[key]?.textContent||
+        (checks.includes(key)?key+' · ':'')+choices[key].selectedOptions[0].text;
+      const chip=el('button',undefined,'filter-chip');
+      chip.append(el('span',label),icon('x',14));
+      chip.setAttribute('aria-label','Remove '+label);
+      chip.onclick=()=>{
+        if(key==='q'){ search.value=''; find(); return; }
+        if(flags[key]) flags[key].setAttribute('aria-pressed','false');
+        else choices[key].selectedIndex=0;
+        render();
+      };
+      active.append(chip);
+    }
+    if(state.size) active.append(clear);
     if(projects===null){
       count.textContent='Search unavailable';
       grid.replaceChildren();
       return;
     }
     const visible=projects.filter(p=>
-      (!enabled('favorites')||favorites.has(p.id)) && (!enabled('needs')||needsTesting(p)) &&
-      (!choices.tag.value||p.tags.includes(choices.tag.value)) &&
+      (!enabled('favorites')||favorites.has(p.id))&&(!enabled('needs')||needsTesting(p))&&
+      (!enabled('ready')||!needsTesting(p))&&(!choices.tag.value||p.tags.includes(choices.tag.value))&&
       checks.every(key=>!choices[key].value||p.status[key]===choices[key].value));
     const sort=choices.sort.value;
-    visible.sort((a,b)=>sort==='name'?a.name.localeCompare(b.name):
-      (sort==='oldest'?1:-1)*a.updated_at.localeCompare(b.updated_at));
-    count.textContent=visible.length+' project'+(visible.length===1?'':'s');
-    grid.replaceChildren();
-    for(const p of visible){
-      const key=JSON.stringify(p);
-      if(!cards.has(key)) cards.set(key,projectCard(p,favorites,toggle,enqueue));
-      grid.append(cards.get(key));
-    }
-    if(!visible.length) grid.append(el('p',catalog.projects.length?'No projects match these filters.':'No projects yet. Publish a revision with the CLI.','muted'));
+    visible.sort((a,b)=>sort==='name'?a.name.localeCompare(b.name):sort==='oldest'?recent(b,a):recent(a,b));
+    count.textContent=total(visible.length);
+    draw(visible);
   }
-  let timer, request;
+  let timer,request;
   async function find(){
     clearTimeout(timer);
     request?.abort();
@@ -236,19 +400,19 @@ export async function library(params) {
       projects=results.projects;
       showWarnings(results.warnings);
       message.textContent='';
-      render();
     }catch(error){
       if(signal.aborted) return;
       projects=null;
       message.textContent='Search failed. '+error.message;
-      render();
     }
+    render();
   }
-  search.addEventListener('input',()=>{
+  search.form.onsubmit=e=>{ e.preventDefault(); find(); };
+  search.oninput=()=>{
     if(search.value.length>256) search.value=limitQuery(search.value);
     request?.abort();
     clearTimeout(timer);
     timer=setTimeout(find,150);
-  });
+  };
   await find();
 }

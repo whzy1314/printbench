@@ -1,41 +1,239 @@
-.mesh-preview { min-width: 0; }
-.mesh-panes { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 18px; margin-top: 12px; }
-.mesh-pane { min-width: 0; overflow-wrap: anywhere; }
-.mesh-pane label { display: flex; align-items: center; font-size: 14px; font-weight: 600; }
-.mesh-pane select { min-width: 50%; flex: 1; text-overflow: ellipsis; }
-.mesh-pane select:disabled { opacity: 1; cursor: default; }
-.mesh-pane canvas {
-  display: block;
-  margin-top: 12px;
-  width: 100%;
-  height: clamp(270px, 43vh, 410px);
-  border: 1px solid #2b4250;
-  border-radius: 10px;
-  touch-action: none;
-  cursor: grab;
+.mesh-preview {
+  --viewer-line: 1px solid var(--line);
+  --viewer-shadow: 0 3px 8px #071a2412, 0 12px 30px #071a2412;
+  min-width: 0;
+  padding: 0;
+  container: mesh / inline-size;
+  background: var(--surface);
+  color: var(--text);
+  border: var(--viewer-line);
+  border-radius: var(--radius);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
-.mesh-pane canvas[hidden] { display: none; }
-.mesh-pane canvas:active { cursor: grabbing; }
-.mesh-pane p { margin: 10px 0 0; font-variant-numeric: tabular-nums; }
-.mesh-preview button[aria-pressed=true] { color: var(--mint); border-color: var(--mint); background: #113c34; }
-.mesh-preview:fullscreen { background: #111e28; overflow: auto; border: none; border-radius: 0; }
-.mesh-preview:fullscreen canvas { height: max(220px, calc(100dvh - 300px)); }
-@media (max-width: 760px) {
-  .mesh-panes { grid-auto-flow: row; }
-  .mesh-pane:not(:only-child) canvas { height: 220px; }
+.mesh-preview [hidden] { display: none !important }
+.mesh-preview .viewer-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 34px;
+  min-width: 34px;
+  padding: 0;
+  color: var(--text);
+  border: 0;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 550;
+  background: transparent;
 }
+.mesh-preview .viewer-button svg { flex-shrink: 0 }
+.mesh-preview .viewer-button:hover:not(:disabled) { background: var(--surface-2) }
+.mesh-preview .viewer-button:is([aria-pressed=true],[aria-expanded=true]) {
+  color: var(--accent);
+  background: color-mix(in srgb,var(--accent) 12%,var(--surface));
+}
+.mesh-parts, .mesh-parts label, .mesh-modes, .viewer-controls, .viewer-swatches, .viewer-options label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mesh-parts { padding: 10px 12px; gap: 12px; border-bottom: var(--viewer-line) }
+.mesh-parts label { flex: 1; min-width: 0; font-size: 12px; font-weight: 600 }
+.mesh-parts select { min-width: 0; max-width: 100%; flex: 1; text-overflow: ellipsis; font-size: 13px }
+.mesh-parts select:disabled { opacity: 1; cursor: default }
+.mesh-parts label:only-of-type select:disabled { background: none; border: 0; appearance: none; padding-left: 0 }
+.mesh-modes { gap: 2px; padding: 2px; background: var(--surface-2); border-radius: 9px; margin-left: auto }
+.mesh-modes .viewer-button { padding: 0 10px }
+.mesh-modes .viewer-button[aria-pressed=true] { background: var(--surface); box-shadow: 0 1px 4px #0619211c }
+.mesh-modes .viewer-button:disabled { opacity: .6; cursor: default }
+.parts-menu { position: relative }
+.parts-list,.viewer-options,.viewer-controls {
+  background: var(--surface);
+  border: var(--viewer-line);
+  border-radius: 12px;
+  box-shadow: var(--viewer-shadow);
+  position: absolute;
+  z-index: 3;
+}
+.parts-list {
+  top: calc(100% + 6px);
+  left: 0;
+  width: min(320px,100cqw - 24px);
+  max-height: min(340px,55dvh);
+  overflow-y: auto;
+  padding: 8px;
+  z-index: 5;
+}
+.parts-list strong { display: block; font-size: 12px; padding: 8px 10px }
+.parts-list .viewer-button { width: 100%; justify-content: start; text-align: left; padding: 8px 10px }
+.parts-list small { margin-left: auto; flex-shrink: 0; color: var(--muted); font-size: 11px }
 
-.mesh-geometry,.printer-fit { font-size:14px; font-variant-numeric:tabular-nums }
-.mesh-geometry:not(:empty),.printer-fit { margin-top:14px; border-top:1px solid var(--line); padding-top:12px }
-.mesh-measures,.build-fields,.build-fields label { display:flex; align-items:center; gap:10px }
-.mesh-measures,.build-fields { flex-wrap:wrap; margin-top:6px }
-.mesh-measures { justify-content:space-between; font-weight:600 }
-.mesh-measures button,.build-fields button { padding:6px 10px }
-.mesh-geometry p.muted,.printer-fit .muted { margin:4px 0; font-size:12px }
-.mesh-warning { color:#ffce93 }
-.mesh-topology:empty { display:none }
-.printer-fit summary { cursor:pointer; font-weight:600; color:var(--mint) }
-.build-fields label { gap:6px; font-size:13px }
-.build-fields input { width:6.5em; min-width:0; font:inherit; color:inherit; background:#0b131b; padding:7px; border-radius:6px; border:1px solid #3b5364 }
-.build-fields input:focus-visible,.printer-fit summary:focus-visible { outline:2px solid var(--mint); outline-offset:2px }
-.printer-fit-result { overflow-wrap:anywhere; margin:8px 0 0 }
+.mesh-stage {
+  --split: 50%;
+  position: relative;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0,1fr);
+  grid-template-rows: minmax(0,1fr);
+  height: clamp(340px,48dvh,570px);
+  background: radial-gradient(ellipse at 50% 40%,var(--surface-2),var(--bg));
+  isolation: isolate;
+}
+.mesh-stage.no-model { height: 180px; border-radius: var(--radius) var(--radius) 0 0 }
+.model-window { display: grid; place-items: center; min-width: 0; min-height: 0 }
+.model-window > svg { color: var(--muted); opacity: .4 }
+.model-window canvas:not([hidden]) + svg { display: none }
+.model-window canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  color: var(--muted);
+  cursor: grab;
+  touch-action: none;
+  outline-offset: -3px;
+}
+.model-window canvas:active { cursor: grabbing }
+[data-mode=split] .model-window + .model-window { box-shadow: inset 1px 0 var(--line) }
+:is([data-mode=overlay],[data-mode=wipe]) .model-window { grid-area: 1/1 }
+[data-mode=overlay] .model-window + .model-window { opacity: .56 }
+[data-mode=wipe] .model-window:first-child { clip-path: inset(0 calc(100% - var(--split)) 0 0) }
+[data-mode=wipe] .model-window + .model-window { clip-path: inset(0 0 0 var(--split)) }
+.wipe-divider {
+  position: absolute;
+  inset: 0 auto 0 clamp(0px,var(--split),100% - 2px);
+  width: 2px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.mesh-stage input[type=range] {
+  position: absolute;
+  top: 50%;
+  /* A native range only travels its track width minus one thumb. Align its
+     center with the exact clipping boundary, including at 0% and 100%. */
+  left: -14px;
+  width: calc(100% + 28px);
+  max-width: none;
+  clip-path: inset(-8px 14px);
+  height: 40px;
+  min-height: 0;
+  margin: -20px 0 0;
+  border: none;
+  background: none;
+  pointer-events: none;
+  appearance: none;
+  padding: 0;
+}
+.mesh-stage input[type=range]::-webkit-slider-thumb {
+  width: 28px; height: 40px; border-radius: 14px;
+  background: var(--surface) linear-gradient(90deg,transparent 37%,var(--accent) 37% 44%,transparent 44% 56%,var(--accent) 56% 63%,transparent 63%) center / 100% 14px no-repeat;
+  border: 1px solid var(--accent); box-shadow: var(--viewer-shadow);
+  appearance: none; pointer-events: auto; cursor: ew-resize;
+}
+.mesh-stage input[type=range]::-moz-range-thumb {
+  width: 28px; height: 40px; border-radius: 14px;
+  background: var(--surface) linear-gradient(90deg,transparent 37%,var(--accent) 37% 44%,transparent 44% 56%,var(--accent) 56% 63%,transparent 63%) center / 100% 14px no-repeat;
+  border: 1px solid var(--accent); box-shadow: var(--viewer-shadow);
+  pointer-events: auto; cursor: ew-resize;
+}
+.viewer-controls {
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  gap: 3px;
+  padding: 5px;
+  bottom: 14px;
+  max-width: calc(100% - 12px);
+}
+.viewer-options { width: 238px; padding: 14px; left: 50%; transform: translateX(-50%); bottom: calc(100% + 8px) }
+.viewer-options label { justify-content: space-between; margin-top: 14px }
+.viewer-swatches { margin-top: 10px }
+.viewer-swatches .viewer-button { min-width: 28px; min-height: 28px; border-radius: 50%; color: #08262a !important }
+.viewer-swatches .viewer-button[aria-pressed=false] svg { visibility: hidden }
+.view-cube {
+  position: absolute;
+  right: 13px;
+  top: 14px;
+  width: 74px;
+  height: 108px;
+  filter: drop-shadow(0 3px 5px #06162218);
+}
+.view-cube .viewer-button {
+  position: absolute;
+  min-width: 0;
+  min-height: 0;
+  width: 37px;
+  height: 37px;
+  background: var(--surface);
+  border: var(--viewer-line);
+  border-radius: 3px;
+  font-size: 10px;
+  color: var(--muted);
+}
+.view-cube .viewer-button:is(:hover,[aria-pressed=true]) { border-color: var(--accent); color: var(--accent) }
+.view-cube .face-Top { top: 0; left: 18.5px; transform: scaleY(.82) rotate(45deg); width: 51px; height: 51px; margin: -7px }
+.view-cube .face-Front { top: 29px; left: 0; transform: skewY(30deg) }
+.view-cube .face-Side { top: 29px; right: 0; transform: skewY(-30deg) }
+.view-cube .face-Isometric { top: 82px; right: 0; border-radius: 8px; width: 28px; height: 28px }
+
+.mesh-captions { display: flex; border-top: var(--viewer-line); padding: 12px 16px 0; gap: 16px }
+.mesh-pane { flex: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; min-width: 0; font-size: 12px }
+.mesh-pane p { margin: 0 }
+.revision-dot { width: 10px; height: 10px; border-radius: 50% }
+.mesh-delta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 10px 16px 0; font-size: 12px }
+.mesh-delta strong { padding: 2px 7px; background: var(--surface-2); border-radius: 5px; color: var(--muted) }
+.mesh-delta strong.axis-change { color: var(--accent); background: color-mix(in srgb,var(--accent) 12%,transparent) }
+.mesh-preview .viewer-help { margin: 5px 16px 14px; font-size: 12px; color: var(--muted) }
+.no-model + .mesh-captions { padding-bottom: 12px }
+.mesh-analysis,.printer-fit { border-top: var(--viewer-line); padding: 0 16px }
+.mesh-preview summary {
+  display: flex;
+  cursor: pointer;
+  align-items: center;
+  gap: 9px;
+  min-height: 45px;
+  list-style: none;
+  font-size: 13px;
+  font-weight: 550;
+}
+.mesh-preview summary:hover { color: var(--accent) }
+.mesh-preview summary::-webkit-details-marker { display: none }
+.mesh-preview summary::after {
+  content: '';
+  margin-left: auto;
+  width: 6px;
+  height: 6px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.mesh-preview [open] summary::after { transform: rotate(225deg) }
+.mesh-geometry:not(:empty),.printer-fit[open] { padding-bottom: 14px }
+.mesh-measures,.build-fields,.build-fields label { display: flex; align-items: center; gap: 10px }
+.mesh-measures,.build-fields { flex-wrap: wrap; margin-top: 6px }
+.mesh-measures { justify-content: space-between; font-weight: 550 }
+.mesh-measures button,.build-fields button { padding: 6px 10px }
+.mesh-geometry p,.printer-fit p { margin: 6px 0 0; font-size: 12px }
+.mesh-warning { color: var(--warning) }
+.mesh-topology:empty { display: none }
+.build-fields label { gap: 6px; font-size: 13px }
+.build-fields input { width: 6.5em; min-width: 0; padding: 7px }
+.mesh-preview:fullscreen { overflow: auto; border-radius: 0; border: none; max-width: none; width: 100%; height: 100%; background: var(--surface) }
+.mesh-preview:fullscreen .mesh-stage { height: max(320px,calc(100dvh - 64px)) }
+@container mesh (width < 780px) {
+  .mesh-parts { flex-wrap: wrap; gap: 6px }
+  .mesh-modes { width: 100%; justify-content: center }
+  .mesh-modes .viewer-button { flex: 1; padding: 0 4px; gap: 4px }
+  .mesh-parts label { flex-direction: column; align-items: stretch }
+}
+@container mesh (width < 580px) {
+  .mesh-stage[data-mode=split] { grid-template-rows: repeat(2,minmax(0,1fr)); height: max(450px,68dvh) }
+  [data-mode=split] .model-window + .model-window { box-shadow: inset 0 1px var(--line) }
+  .mesh-captions { flex-direction: column; gap: 6px }
+  .view-cube { transform: scale(.88); transform-origin: top right; right: 8px; top: 10px }
+  .viewer-controls { gap: 1px }
+  .mesh-preview .viewer-button:not(.parts-list button,.view-cube button,.viewer-swatches button) { min-width: min(34px,12cqw) }
+}

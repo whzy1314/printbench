@@ -45,8 +45,8 @@ function fixture(dir) {
   return spawn('python3',['-u',...args,'serve','--port','0'],{env,stdio:['ignore','pipe','inherit']});
 }
 
-test('browse, inspect parts, read print reports, compare and swap revisions', {timeout:60000}, async t=>{
-  const dir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'printbench-browser-'));
+async function workspace(t) {
+  const dir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'printbench-workspace-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const server=fixture(dir);
   t.after(()=>server.kill());
@@ -57,18 +57,40 @@ test('browse, inspect parts, read print reports, compare and swap revisions', {t
   const page=await browser.newPage();
   page.setDefaultTimeout(5000);
   const errors=[];
-  page.on('pageerror', error=>errors.push(error.message));
-  const visible=text=>page.getByText(text,{exact:true}).first().waitFor();
-  const part=rev=>page.getByLabel('Part for '+rev);
+  page.on('pageerror',e=>errors.push(e.message));
+  page.on('request',req=>{
+    if(req.method()!=='GET'||new URL(req.url()).origin!==new URL(url).origin)
+      errors.push(req.method()+' '+req.url());
+  });
+  t.after(()=>assert.deepEqual(errors,[]));
   const button=name=>page.getByRole('button',{name,exact:true});
+  const click=name=>button(name).click();
+  const visible=text=>page.getByText(text,{exact:true}).first().waitFor();
   const fits=async()=>assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  return {url,page,dir,button,click,visible,fits};
+}
+
+test('browse, inspect parts, read print reports, compare and swap revisions', {timeout:60000}, async t=>{
+  const {url,page,dir,button,visible,fits}=await workspace(t);
+  const part=rev=>page.getByLabel('Part for '+rev);
+  const tab=name=>page.locator('.project-tabs [data-tab='+name+']').click();
   await page.goto(url);
-  await page.getByText('Open project →').click();
+  await page.getByText('Test box',{exact:true}).click();
   await visible('No STL supplied for this revision.');
+  await tab('history');
   await visible('No print attempts recorded.');
+  await tab('overview');
   await page.getByLabel('Browse revisions').selectOption('r2');
   await page.getByText(/11 × 12 × 8 mm .* SHA-256 verified/).waitFor();
+  await tab('history');
   await visible('Fits now');
+  await visible('50% success');
+  await button('Compare first').click();
+  await button('Compare second').click();
+  const comparison=page.getByRole('dialog',{name:'Compare prints'});
+  assert.equal(await comparison.locator('.attempt').count(),2);
+  await button('Close').click();
+  await page.locator('.report-dialog').waitFor({state:'detached'});
   assert.deepEqual(await page.locator('.attempt .notes').allTextContents(),['Fits now','<b>Too tight</b>']);
   assert.match(await page.locator('.settings').first().textContent(),/0.2 mm layers · 0% infill/);
   const photo=page.locator('.attachment img');
@@ -78,19 +100,31 @@ test('browse, inspect parts, read print reports, compare and swap revisions', {t
   const downloaded=page.waitForEvent('download');
   await page.getByText('report.txt ↓').click();
   assert.equal(fs.readFileSync(await (await downloaded).path(),'utf8'),'first report');
+  await tab('overview');
   await part('r2').selectOption('broken.stl');
   await page.getByText(/Preview unavailable/).waitFor();
+  await tab('files');
   await visible('Files & provenance');
+  await tab('overview');
   await part('r2').selectOption('box.stl');
   await page.getByText(/25 × 12 × 8 mm .* SHA-256 verified/).waitFor();
   for(const name of ['Front','Top','Side','Isometric','Zoom in','Zoom out','Reset view']) await button(name).click();
+  await button('Appearance').click();
+  await page.getByText('Model color',{exact:true}).click();
+  assert.equal(await button('Appearance').getAttribute('aria-expanded'),'true');
+  await button('Sky').click();
+  await page.getByLabel('Material',{exact:true}).selectOption('Metal');
+  await page.keyboard.press('Escape');
+  await button('Grid').click();
   await button('Wireframe').click();
   assert.equal(await button('Wireframe').getAttribute('aria-pressed'),'true');
   if(await page.evaluate(()=>document.fullscreenEnabled)){
     await button('Fullscreen').click();
     await button('Exit fullscreen').click();
   }
-  await page.getByText('Compare revisions').click();
+  await tab('revisions');
+  await page.locator('.revision-timeline').waitFor();
+  await page.getByText('Compare revisions',{exact:true}).click();
   await page.locator('canvas:visible').nth(1).waitFor();
   assert.equal(await part('r1').inputValue(),'box.stl');
   assert.equal(await part('r2').inputValue(),'box.stl');
@@ -100,26 +134,45 @@ test('browse, inspect parts, read print reports, compare and swap revisions', {t
     await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
     return Array.from(document.querySelectorAll('canvas'),c=>c.toDataURL());
   });
+  assert.equal(await button('Grid').getAttribute('aria-pressed'),'false');
+  assert.equal(await button('Wireframe').getAttribute('aria-pressed'),'true');
+  await button('Appearance').click();
+  assert.equal(await button('Sky').getAttribute('aria-pressed'),'true');
+  assert.equal(await page.getByLabel('Material',{exact:true}).inputValue(),'Metal');
+  await page.keyboard.press('Escape');
+  await button('Wipe').click();
+  const range=page.getByLabel('Comparison split');
+  await range.press('ArrowLeft');
+  assert.equal(await range.inputValue(),'49');
+  await button('Overlay').click();
+  assert.equal(await button('Overlay').getAttribute('aria-pressed'),'true');
+  await button('Split').click();
   const before=await pixels();
   await page.locator('canvas').first().press('ArrowRight');
   const after=await pixels();
   for(const i of [0,1]) assert.ok(before[i]!==after[i], 'both linked meshes must rotate');
+  await button('Overlay').click();
+  assert.equal(await page.locator('.revision-dot:visible').count(),2);
+  await part('r2').selectOption('broken.stl');
+  await page.getByText(/Preview unavailable/).waitFor();
+  assert.equal(await page.locator('.revision-dot:visible').count(),0);
+  assert.equal(await button('Split').getAttribute('aria-pressed'),'true');
   await part('r2').selectOption('lid.STL');
   await page.getByText(/11 × 12 × 8 mm .* SHA-256 verified/).waitFor();
   assert.equal(await part('r1').inputValue(),'box.stl');
   await fits();
   await page.setViewportSize({width:375,height:740});
   await fits();
-  await page.getByText('⇄ Swap').click();
+  await page.getByText('Swap').click();
   await page.waitForURL('**/?project=box&revision=r1&compare=r2');
   await page.getByLabel('From',{exact:true}).selectOption(longestRevision);
   await visible('No STL supplied for this revision.');
   await page.locator('canvas:visible').waitFor();
-  await page.getByText('⇄ Swap').click();
-  await visible('← Back to '+longestRevision);
+  await page.getByText('Swap').click();
+  await visible('Back to '+longestRevision);
   await fits();
-  await page.getByText('⇄ Swap').click();
-  await page.getByText('← Back to r1').click();
+  await page.getByText('Swap').click();
+  await page.getByText('Back to r1').click();
   await visible('First');
   await fits();
   // A delayed mesh must neither block other panels nor replace a newer selection.
@@ -133,12 +186,16 @@ test('browse, inspect parts, read print reports, compare and swap revisions', {t
   await page.route('**/r2/attempt-pages', route=>route.fulfill({status:409,json:{error:'Bad report'}}),{times:1});
   await page.goto(url+'/?project=box&revision=r2');
   await visible('Loading lid.STL…');
+  await tab('history');
   await visible('Print history unavailable — Bad report');
   await button('Retry loading reports').click();
   await visible('Report second is unreadable.');
   await visible('<b>Too tight</b>');
+  await tab('overview');
   await visible('Second');
+  await tab('files');
   await visible('Files & provenance');
+  await tab('overview');
   await part('r2').selectOption('box.stl');
   await page.getByText(/25 × 12 × 8 mm .* SHA-256 verified/).waitFor();
   release();
@@ -154,6 +211,7 @@ for n in range(19):
     store.record_attempt('box', 'r2', dict(id=f'extra-{n}', printer='A1', material='PLA',
                                           result='passed', feedback=f'Print {n}'))
 `,join(dir,'library')]);
+  await tab('history');
   await page.reload();
   await visible('Print 18');
   await visible('Report second is unreadable.');
@@ -163,16 +221,10 @@ for n in range(19):
   await visible('Print 18');
   assert.equal(await page.locator('.attempt').count(),21);
   assert.equal(await button('Load older reports').isVisible(),false);
-  assert.deepEqual(errors,[]);
 });
 
 test('catalog, generated previews, favorites, assembly, printer fit and ZIP', {timeout:60000}, async t=>{
-  const dir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'printbench-library-'));
-  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  const server=fixture(dir);
-  t.after(()=>server.kill());
-  const [line]=await once(createInterface({input:server.stdout}),'line');
-  const {url}=JSON.parse(line);
+  const {url,page,dir,button,visible,fits}=await workspace(t);
   function publish(spec) {
     const path=join(dir,'project.json');
     fs.writeFileSync(path,JSON.stringify({revision:'v1',dimensions_mm:[25,12,8],
@@ -186,16 +238,7 @@ test('catalog, generated previews, favorites, assembly, printer fit and ZIP', {t
     status_evidence:{mesh:'report.txt',slicer:'report.txt',physical:'fit.png'}});
   publish({id:'broken',name:'Damaged'});
   fs.writeFileSync(join(dir,'library/broken/revisions/v1/manifest.json'),'bad');
-  const browser=await chromium.launch();
-  t.after(()=>browser.close());
-  const page=await browser.newPage();
-  page.setDefaultTimeout(5000);
-  const errors=[];
-  page.on('pageerror',e=>errors.push(e.message));
-  const visible=text=>page.getByText(text,{exact:true}).first().waitFor();
-  const button=name=>page.getByRole('button',{name,exact:true});
   const titles=()=>page.locator('.project-card h3').allTextContents();
-  const fits=async()=>assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   await page.goto(url);
   await visible('3 projects');
   await page.getByText(/Project broken could not be read/).waitFor();
@@ -206,30 +249,44 @@ test('catalog, generated previews, favorites, assembly, printer fit and ZIP', {t
   await page.getByLabel('Sort projects').selectOption('name');
   assert.deepEqual(await titles(),['Adapter','Camera bracket','Test box']);
   await button('Favorite Camera bracket').click();
-  await button('★ Favorites').click();
+  await button('Filters').click();
+  await button('Favorites').click();
+  await button('Done').click();
   assert.deepEqual(await titles(),['Camera bracket']);
   await page.reload();
   await visible('1 project');
   assert.equal(await button('Favorite Camera bracket').getAttribute('aria-pressed'),'true');
   await button('Clear filters').click();
+  await button('Filters').click();
   await button('Needs testing').click();
+  await button('Done').click();
   assert.deepEqual((await titles()).sort(),['Camera bracket','Test box']);
+  await button('Filters').click();
   await page.getByLabel('Published physical status').selectOption('passed');
+  await button('Done').click();
   await visible('No projects match these filters.');
   await button('Clear filters').click();
+  await button('Filters').click();
   await page.getByLabel('Published slicer status').selectOption('passed');
+  await button('Done').click();
   assert.deepEqual(await titles(),['Adapter']);
   await button('Clear filters').click();
   await page.getByLabel('Search projects').fill('HINGE adjustable');
   await visible('1 project');
   assert.deepEqual(await titles(),['Camera bracket']);
+  await button('Filters').click();
   await page.getByLabel('Filter by tag').selectOption('electronics');
+  await button('Done').click();
   await page.setViewportSize({width:375,height:780});
   await fits();
   await page.getByText('Camera bracket',{exact:true}).click();
+  await page.getByText('Geometry analysis').click();
   await page.getByText(/Surface area ·/).waitFor();
   await button('Check mesh for v1').click();
   await page.getByText(/Estimated volume · 400 mm³/).waitFor();
+  await button('Parts').click();
+  await button('box.stl').click();
+  assert.ok(await page.getByText(/Estimated volume · 400 mm³/).isVisible());
   await page.getByText('Printer fit',{exact:true}).click();
   for(const [axis,value] of [['X','12'],['Y','25'],['Z','8']]){
     await page.getByLabel('Build '+axis+' (mm)').fill(value);
@@ -257,16 +314,10 @@ with zipfile.ZipFile(sys.argv[1]) as z:
   await page.getByText('#electronics').click();
   await visible('1 project');
   assert.deepEqual(await titles(),['Camera bracket']);
-  assert.deepEqual(errors,[]);
 });
 
 test('library preserves hidden previews, historical tags, Unicode queries and search recovery', {timeout:60000}, async t=>{
-  const dir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'printbench-filters-'));
-  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  const server=fixture(dir);
-  t.after(()=>server.kill());
-  const [line]=await once(createInterface({input:server.stdout}),'line');
-  const {url}=JSON.parse(line);
+  const {url,page,dir,button}=await workspace(t);
   execFileSync('python3',['-c',`
 import sys
 from pathlib import Path
@@ -287,13 +338,7 @@ for project in ('extra','photo'):
     store.record_attempt(project,'r1',dict(id='fit',printer='A1',material='PLA',feedback='Check',result='failed'))
 (store.root/'photo/attempts/r1/fit/manifest.json').write_text('bad')
 `,dir]);
-  const browser=await chromium.launch();
-  t.after(()=>browser.close());
-  const page=await browser.newPage({viewport:{width:1400,height:1000}});
-  page.setDefaultTimeout(5000);
-  const errors=[];
-  page.on('pageerror',error=>errors.push(error.message));
-  const button=name=>page.getByRole('button',{name,exact:true});
+  await page.setViewportSize({width:1400,height:1000});
   const clear=button('Clear filters');
   let resume, started=0;
   const twoRequests=Promise.withResolvers();
@@ -308,14 +353,18 @@ for project in ('extra','photo'):
   // Hide all three cards while the first two are loading and the third is queued.
   await twoRequests.promise;
   assert.equal(started,2);
-  await button('★ Favorites').click();
+  await button('Filters').click();
+  await button('Favorites').click();
+  await button('Done').click();
   assert.equal(await page.locator('.project-card').count(),0);
   resume();
   await page.waitForLoadState('networkidle');
   await clear.click();
   await page.locator('.cover canvas').nth(2).waitFor();
   assert.equal(started,3);
+  await button('Filters').click();
   await button('Needs testing').click();
+  await button('Done').click();
   assert.deepEqual((await page.locator('.project-card h3').allTextContents()).sort(),['Extra','Photo','Test box']);
   await page.goto(url+'/?project=old&revision=r1');
   await page.getByText('#retired',{exact:true}).click();
@@ -338,5 +387,154 @@ for project in ('extra','photo'):
   await page.getByText(/Search failed/).waitFor();
   await clear.click();
   assert.equal(await page.locator('.project-card').count(),4);
-  assert.deepEqual(errors,[]);
+});
+
+test('navigation, commands, saved filters, dashboard, collections and journal', {timeout:60000}, async t=>{
+  const {url,page,dir,click,visible,fits}=await workspace(t);
+  const project=join(dir,'other.json');
+  fs.writeFileSync(project,JSON.stringify({id:'clamp',name:'Clamp',revision:'r1',tags:['jigs'],
+    dimensions_mm:[25,12,8],requirements:['Fits'],notes:'Bench',artifacts:['box.stl']}));
+  execFileSync('python3',['-m','printbench','--data',join(dir,'library'),'publish','--spec',project,'--source',dir]);
+  const nav=name=>page.getByRole('navigation',{name:'Workspace'}).getByRole('link',{name,exact:true}).click();
+  await page.goto(url);
+  await visible('2 projects');
+  await page.keyboard.press('/');
+  const search=page.getByLabel('Search projects');
+  assert.ok(await search.evaluate(e=>e===document.activeElement));
+  await search.fill('jigs');
+  await visible('1 project');
+  await click('List view');
+  await click('Filters');
+  await click('Save filters');
+  await click('Clear filters');
+  await visible('2 projects');
+  await click('Toggle navigation');
+  await page.reload();
+  await page.locator('.library.list-view').waitFor();
+  assert.equal(await page.getByLabel('Toggle navigation').getAttribute('aria-expanded'),'false');
+  await click('Filters');
+  await click('Load saved');
+  await visible('1 project');
+  assert.equal(await search.inputValue(),'jigs');
+  await click('Grid view');
+  await click('Favorite Clamp');
+  await nav('Dashboard');
+  await page.locator('.dashboard-stats').waitFor();
+  assert.deepEqual(await page.locator('.dashboard-stats strong').allTextContents(),['2','1','2','0']);
+  await click('Favorite Clamp');
+  assert.equal(await page.locator('.dashboard-stats strong').nth(1).innerText(),'0');
+  await nav('Collections');
+  await page.locator('.collection-list a').click();
+  await visible('1 project');
+  assert.equal(new URL(page.url()).searchParams.get('tag'),'jigs');
+  await page.keyboard.press('Control+k');
+  await page.getByLabel('Find a command or project').fill('Test box');
+  await page.locator('#results a').waitFor();
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await page.locator('.project-tabs').waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('project'),'box');
+  await page.setViewportSize({width:360,height:740});
+  await click('Toggle navigation');
+  assert.equal(await page.locator('.topbar button').first().getAttribute('aria-expanded'),'true');
+  await nav('Print history');
+  await visible('50% success');
+  await visible('Fits now');
+  await fits();
+  await search.fill('clamp');
+  await search.press('Enter');
+  await visible('1 project');
+  await fits();
+  await click('Filters');
+  await page.getByLabel('Published mesh status').selectOption('passed');
+  await click('Done');
+  await visible('No projects match these filters.');
+  await click('Remove mesh · passed');
+  await visible('1 project');
+  await fits();
+});
+
+test('theme, printer profiles and local inspection of server ZIP downloads', {timeout:60000}, async t=>{
+  const {url,page,dir,click,visible,fits}=await workspace(t);
+  const go=view=>page.goto(url+'/?view='+view);
+  const active=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('printbench.build-mm')));
+  await go('printers');
+  await click('Add printer');
+  await page.getByLabel('Printer name').fill('Bench');
+  for(const axis of ['X','Y','Z']) await page.getByLabel(axis+' (mm)').fill('200');
+  await click('Save printer');
+  await visible('Selected');
+  assert.ok(await page.evaluate(()=>document.activeElement.tagName==='BUTTON'));
+  await click('Edit');
+  await page.getByLabel('X (mm)').fill('0');
+  await click('Save printer');
+  await visible('Enter three positive dimensions.');
+  await page.getByLabel('X (mm)').fill('125.25');
+  await click('Save printer');
+  assert.deepEqual(await active(),[125.25,200,200]);
+  await click('Clear selection');
+  assert.equal(await active(),null);
+  await click('Use for fit');
+  await page.goto(url+'/?project=box&revision=r2&tab=validation');
+  await page.getByText('Printer fit',{exact:true}).click();
+  await page.getByText(/Fits as supplied/).waitFor();
+  assert.equal(await page.getByLabel('Build X (mm)').inputValue(),'125.25');
+  await page.getByRole('link',{name:'Manage printers'}).click();
+  await click('Delete');
+  await click('Cancel');
+  await click('Delete');
+  await click('Confirm delete');
+  assert.equal(await active(),null);
+  await go('settings');
+  await click('Dark');
+  await page.reload();
+  assert.equal(await page.getByRole('button',{name:'Dark',exact:true}).getAttribute('aria-pressed'),'true');
+  await click('Change theme');
+  assert.equal(await page.getByRole('button',{name:'Light',exact:true}).getAttribute('aria-pressed'),'true');
+  await click('List');
+  await page.goto(url);
+  await page.locator('.library.list-view').waitFor();
+  await go('import');
+  const zip=await page.request.get(url+'/api/projects/box/revisions/r2/archive.zip');
+  assert.ok(zip.ok());
+  const dataTransfer=await page.evaluateHandle(bytes=>{
+    const items=new DataTransfer();
+    items.items.add(new File([Uint8Array.from(bytes)],'box.zip',{type:'application/zip'}));
+    return items;
+  },Array.from(await zip.body()));
+  await page.dispatchEvent('.archive-drop','drop',{dataTransfer});
+  await page.getByText(/Artifact hashes verified/).waitFor();
+  await page.locator('.archive-project canvas[role=img]').waitFor();
+  await page.setViewportSize({width:360,height:700});
+  await page.getByText('Publication spec',{exact:true}).click();
+  await fits();
+  const spec=JSON.parse(await page.locator('.publish-instructions details pre').innerText());
+  assert.deepEqual(spec.artifacts,['lid.STL','box.stl','broken.stl']);
+  const path=join(dir,'inspected.json');
+  fs.writeFileSync(path,JSON.stringify(spec));
+  const result=execFileSync('python3',['-m','printbench','--data',join(dir,'restored'),
+    'publish','--spec',path,'--source',dir]);
+  assert.equal(JSON.parse(result).revision,'r2');
+  await page.locator('input[type=file]').setInputFiles({name:'bad.zip',mimeType:'application/zip',buffer:Buffer.from('broken')});
+  await page.locator('.archive-status[role=alert]').waitFor();
+  assert.equal(await page.locator('.archive-project').count(),0);
+});
+
+test('empty library and inaccessible browser preferences', {timeout:30000}, async t=>{
+  const {url,page,click,visible}=await workspace(t);
+  await page.addInitScript(()=>{
+    localStorage.setItem('printbench.theme','invalid');
+    localStorage.setItem('printbench.favorites.v1','invalid JSON');
+    Storage.prototype.setItem=()=>{throw Error('Storage full');};
+  });
+  await page.route('**/api/catalog',route=>route.fulfill({json:{projects:[],warnings:[]}}));
+  await page.goto(url+'/?favorites=1');
+  await visible('No projects yet');
+  assert.equal(await page.title(),'Favorites · PrintBench');
+  assert.equal(await page.locator('html').getAttribute('data-theme'),'system');
+  await click('Filters');
+  await click('Save filters');
+  await visible('Preferences could not be saved on this device.');
+  await page.getByRole('link',{name:'Inspect a project ZIP'}).click();
+  await visible('Drop a PrintBench ZIP here');
 });

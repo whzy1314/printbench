@@ -118,13 +118,16 @@ class HTTPTests(unittest.TestCase):
                 self.assertTrue((WEB / name).is_file())
 
     def test_static_ui_and_tamper_refusal(self):
-        for path,expected in [('/',b'PrintBench'),('/app.js',b'library.mjs'),('/api.mjs',b'fetch'),('/detail.mjs',b'renderPreview'),
-                              ('/library.mjs',b'library'),('/geometry.mjs',b'checkMesh'),('/viewer.mjs',b'parseSTL'),
-                              ('/style.css',b'@media'),('/preview.mjs',b'renderPreview'),
-                              ('/comparison.mjs',b'compareRevisions'),('/preview.css',b'.mesh-pane')]:
-            status,headers,data = self.request(path)
-            self.assertEqual(status,200)
-            self.assertIn(expected,data)
+        expected = {asset.name for asset in WEB.iterdir()
+                    if asset.suffix in {'.js','.mjs','.css','.html','.woff2','.svg','.txt'}}
+        self.assertEqual({name for name, _ in STATIC.values()},expected)
+        for path,(name,mime) in STATIC.items():
+            with self.subTest(path=path):
+                status,headers,data = self.request(path)
+                self.assertEqual(status,200)
+                self.assertEqual(headers['Content-Type'],mime)
+                self.assertTrue(data)
+                self.assertEqual(data,(WEB/name).read_bytes())
         (self.store.root/'tile/revisions/r1/tile.stl').write_bytes(b'broken')
         self.assertEqual(self.request('/api/projects/tile/revisions/r1/files/tile.stl')[0],409)
 

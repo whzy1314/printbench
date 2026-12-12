@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {parseSTL, projectTriangles, gridStep, VIEWS, MAX_PREVIEW_BYTES, STLViewer} from '../web/viewer.mjs';
+import {parseSTL, projectTriangles, paintTriangles, gridStep, VIEWS, MAX_PREVIEW_BYTES, STLViewer, viewerPreferences} from '../web/viewer.mjs';
 import {loadMesh, partLists} from '../web/preview.mjs';
 
 function binary() {
@@ -54,6 +54,9 @@ test('STL selectors preserve order, ignore non-STLs and initially pair the same 
   assert.equal(partLists([a])[0].initial, 0);
   assert.deepEqual(partLists([a, project('renamed.stl')]).map(l => l.initial), [0,0]);
   assert.deepEqual(partLists([project('abc.pdf'), a])[0].parts, []);
+  assert.deepEqual(partLists([a, project('right.stl','left.stl')]).map(l => l.initial), [0,1]);
+  // Prefer an exact filename match even if a case-insensitive match comes first.
+  assert.deepEqual(partLists([a, project('left.stl','base.stl')]).map(l => l.initial), [1,1]);
 });
 
 test('preview only parses the selected verified revision artifact', async t => {
@@ -115,6 +118,31 @@ test('grid uses mm intervals that stay readable at different zoom scales', () =>
   }
 });
 
+test('saved viewer preferences accept known options and ignore corrupt local data', () => {
+  const expected = {grid:false,wireframe:true,color:'Sky',material:'Metal'};
+  assert.deepEqual(viewerPreferences(expected),expected);
+  for (const invalid of [undefined, [], null, 'Sky',
+    {color:'constructor',material:'Glass',grid:0,wireframe:'false'}, {color:{toString:null}}]) {
+    assert.deepEqual(viewerPreferences(invalid),{grid:true,wireframe:false,color:'Jade',material:'Satin'});
+  }
+});
+
+test('surface finishes modify highlights and wireframe never fills the model', () => {
+  const ctx = {beginPath(){},moveTo(){},lineTo(){},closePath(){},stroke(){},fill(){this.last=this.fillStyle;}};
+  const triangles = [{points:[[0,0],[10,0],[0,10]],light:0.5,highlight:1}];
+  const color = [60,120,160];
+  const shade = material => {
+    paintTriangles(ctx,triangles,false,color,material);
+    return ctx.last;
+  };
+  assert.equal(shade('Matte'),'rgb(30,60,80)');
+  assert.equal(new Set(['Matte','Satin','Metal'].map(shade)).size,3);
+  ctx.last=null;
+  paintTriangles(ctx,triangles,true,color);
+  assert.equal(ctx.last,null);
+  assert.equal(ctx.strokeStyle,'rgb(60,120,160)');
+});
+
 test('ASCII and binary parser enforce triangle and size limits', () => {
   const ascii = new TextEncoder().encode('solid a\n' + 'vertex 0 0 1\n'.repeat(50000*3+1) + 'endsolid a');
   assert.throws(() => parseSTL(ascii.buffer), /50,000/);
@@ -173,4 +201,40 @@ test('either canvas drives both cameras, coalesces frames and releases listeners
   key(1, 'Home');
   assert.equal(viewer.yaw, VIEWS.Side[0]);
   assert.equal(pending, undefined);
+});
+
+test('preset changes take the shortest turn, finish exactly, and allow manual interruption', t => {
+  const previous = new Map();
+  let pending;
+  for (const [key,value] of Object.entries({
+    matchMedia:()=>({matches:true}), ResizeObserver:class {disconnect(){}},
+    requestAnimationFrame(fn){pending=fn;return 1;},cancelAnimationFrame(){pending=undefined;},
+  })) {
+    previous.set(key,Object.getOwnPropertyDescriptor(globalThis,key));
+    globalThis[key]=value;
+  }
+  t.after(()=>{
+    for(const [key,descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis,key,descriptor);
+      else delete globalThis[key];
+    }
+  });
+  const viewer = new STLViewer([]);
+  viewer.rotate(6*Math.PI);
+  viewer.view('Front');
+  const start = viewer.transition.start;
+  pending(start+80);
+  assert.ok(viewer.yaw<0 && viewer.yaw>VIEWS.Isometric[0]);
+  pending(start+240);
+  assert.deepEqual([viewer.yaw,viewer.pitch],VIEWS.Front);
+  assert.equal(viewer.transition,null);
+  viewer.view('Top');
+  viewer.rotate(0.2);
+  pending(start+500);
+  assert.deepEqual([viewer.yaw,viewer.pitch],[0.2,0]);
+  assert.equal(viewer.preset,null);
+  globalThis.matchMedia = () => ({matches:false});
+  viewer.view('Side');
+  assert.deepEqual([viewer.yaw,viewer.pitch],VIEWS.Side);
+  viewer.destroy();
 });

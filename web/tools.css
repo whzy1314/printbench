@@ -1,0 +1,110 @@
+.tools-page {
+  max-width: 960px;
+  overflow-wrap: anywhere;
+}
+.tools-page .panel { padding: clamp(16px, 2vw, 24px); }
+.tools-page h2 { margin: 0; font-size: 1rem; }
+.tools-page p { margin: 8px 0; }
+.tools-intro { margin-bottom: 24px; }
+.tool-actions, .tool-options, .printer-title, .archive-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tool-setting { max-width: 690px; margin-bottom: 16px; }
+.tool-options { margin-top: 18px; }
+.tool-options button { flex-direction: column; flex: 1; gap: 10px; padding: 16px 8px; }
+.tool-options button svg { width: 22px; height: 22px; }
+.tool-options [aria-pressed="true"], .archive-drop.dragging {
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.printer-form { max-width: 730px; }
+.printer-fields {
+  display: grid;
+  grid-template-columns: 2fr repeat(3, 1fr);
+  gap: 12px;
+  margin: 18px 0;
+}
+.printer-fields label { display: grid; gap: 6px; font-size: .85rem; }
+.printer-fields label, .printer-fields input { min-width: 0; width: 100%; }
+.printer-cards:not([hidden]) {
+  margin-top: 20px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+  gap: 16px;
+}
+.printer-card { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.printer-card .tool-actions { margin-top: auto; }
+.printer-card.selected-printer { border-color: var(--accent); }
+.printer-title svg { color: var(--muted); }
+.printer-size { font-variant-numeric: tabular-nums; letter-spacing: -.02em; font-size: 1.24rem; }
+.printer-selected {
+  margin-left: auto;
+  font-size: .8rem;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+  border-radius: 20px;
+  padding: 4px 10px;
+}
+.tools-page .tools-error { color: var(--danger); }
+.tools-error:empty, .archive-status:empty { display: none; }
+.tools-page .tools-empty, .archive-drop {
+  padding: clamp(30px, 6vw, 64px) 16px;
+  text-align: center;
+  grid-column: 1 / -1;
+}
+.tools-empty > svg, .archive-drop > svg { color: var(--accent); margin-bottom: 16px; }
+.archive-drop {
+  border: 1.5px dashed color-mix(in srgb, var(--muted) 62%, transparent);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.archive-drop button { margin-top: 16px; }
+.archive-drop.has-file {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  text-align: left;
+}
+.archive-drop.has-file > svg { margin: 0; flex-shrink: 0; width: 22px; }
+.archive-drop.has-file p { display: none; }
+.archive-drop.has-file button { margin: 0 0 0 auto; flex-shrink: 0; }
+.archive-status { margin: 20px 0; color: var(--accent); flex-wrap: nowrap; }
+.archive-status svg { flex-shrink: 0; }
+.archive-project canvas {
+  width: 100%;
+  height: clamp(200px, 35vh, 440px);
+  display: block;
+  margin-top: 18px;
+  touch-action: none;
+  border-radius: var(--radius);
+  cursor: grab;
+}
+.archive-project canvas:active { cursor: grabbing; }
+.archive-project details { margin-top: 18px; }
+.archive-result {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  align-items: start;
+  gap: 16px;
+}
+.archive-result > * { min-width: 0; }
+.tools-page summary { cursor: pointer; color: var(--accent); }
+.publish-instructions pre {
+  padding: 14px;
+  max-height: 250px;
+  white-space: pre-wrap;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  background: var(--surface-2);
+  border-radius: 8px;
+}
+@media (max-width: 680px) {
+  .printer-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .printer-fields label:first-child { grid-column: 1/-1; }
+  .tool-options button { font-size: .85rem; }
+}

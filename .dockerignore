@@ -13,3 +13,13 @@
 !web/library.mjs
 !web/detail.mjs
 !web/geometry.mjs
+!web/icons.mjs
+!web/journal.mjs
+!web/tools.mjs
+!web/archive.mjs
+!web/detail.css
+!web/tools.css
+!web/inter.woff2
+!web/licenses.txt
+!web/logo.svg
+!web/journal-data.mjs
