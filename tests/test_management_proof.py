@@ -38,7 +38,7 @@ class ProofTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.base = Path(tmp.name)
+        self.base = Path(tmp.name).resolve()
         self.store = Store(self.base / 'library')
         self.command = [sys.executable, '-m', 'printbench', '--data', str(self.store.root),
                         'serve', '--port', '0']

@@ -135,7 +135,7 @@ def validate_spec(spec):
     if not isinstance(spec, dict):
         raise BenchError('Specification must be an object')
     allowed = {'id','revision','name','requirements','dimensions_mm','notes','status',
-               'status_evidence','artifacts','thumbnail'}
+               'status_evidence','artifacts','thumbnail','tags'}
     if set(spec) - allowed:
         raise BenchError('Unknown specification fields')
     identifier(spec.get('id'))
@@ -143,6 +143,13 @@ def validate_spec(spec):
     for key in ['name','notes']:
         if not isinstance(spec.get(key), str) or not spec[key].strip() or len(spec[key]) > 10000:
             raise BenchError(f'{key} must be nonempty text (max 10000 characters)')
+    tags = spec.get('tags', [])
+    if not isinstance(tags, list) or len(tags) > 24:
+        raise BenchError('Expected up to 24 tags')
+    for tag in tags:
+        identifier(tag)
+    if len(set(tags)) != len(tags):
+        raise BenchError('Duplicate tag')
     req = spec.get('requirements')
     if not isinstance(req, list) or not req or len(req) > 100 or any(
             not isinstance(v, str) or not v.strip() or len(v) > 10000 for v in req):
@@ -176,6 +183,62 @@ def validate_spec(spec):
             raise BenchError(f'{key} status requires a supplied evidence artifact')
 
 
+def validate_file_entry(entry):
+    if not isinstance(entry, dict):
+        raise BenchError('Invalid artifact entry')
+    filename(entry.get('name'))
+    if not isinstance(entry.get('sha256'), str) or not re.fullmatch('[a-f0-9]{64}', entry['sha256']):
+        raise BenchError('Invalid artifact hash')
+    if type(entry.get('bytes')) is not int or not 0 <= entry['bytes'] <= MAX_FILE:
+        raise BenchError('Invalid artifact size')
+
+
+def verified_file(fd, entries, name):
+    entry = next((a for a in entries if a['name'] == name), None)
+    if entry is None:
+        raise BenchError('Artifact is not published')
+    data = read_bytes(fd, name)
+    if len(data) != entry['bytes'] or hashlib.sha256(data).hexdigest() != entry['sha256']:
+        raise BenchError('Artifact integrity check failed')
+    return data, entry
+
+
+def install_record(pfd, parent, key, content, manifest_bytes, index_bytes, *, ancestor=None):
+    """Install immutable files before publishing the pointer, under the writer lock."""
+    try:
+        os.stat(key, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise BenchError('Record path already exists (possibly an unpublished orphan)')
+    stage = '.stage-' + uuid.uuid4().hex
+    installed = committed = False
+    os.mkdir(stage, mode=0o700, dir_fd=parent)
+    try:
+        with child_directory(parent, stage) as staging:
+            for name, data in content.items():
+                write_bytes(staging, name, data)
+            write_bytes(staging, 'manifest.json', manifest_bytes)
+            os.fsync(staging)
+        os.rename(stage, key, src_dir_fd=parent, dst_dir_fd=parent)
+        installed = True
+        os.fsync(parent)
+        if ancestor is not None:
+            os.fsync(ancestor)
+        replace_index(pfd, index_bytes)
+        committed = True
+    finally:
+        if installed and not committed:
+            # A replace can succeed and still raise before returning. Keep the
+            # installed record if reading back the committed pointer fails.
+            try:
+                committed = read_bytes(pfd, 'project.json', MAX_JSON) == index_bytes
+            except FileNotFoundError:
+                pass
+        if not committed:
+            shutil.rmtree(key if installed else stage, dir_fd=parent)
+
+
 class Store:
     def __init__(self, root):
         self.root = Path(os.path.abspath(root))
@@ -199,6 +262,16 @@ class Store:
             identifier(rev)
         if len(set(revisions)) != len(revisions) or index.get('current') not in revisions:
             raise BenchError('Invalid current revision pointer')
+        attempts = index.get('attempts', {})
+        if not isinstance(attempts, dict) or set(attempts) - set(revisions):
+            raise BenchError('Invalid attempt index')
+        for ids in attempts.values():
+            if not isinstance(ids, list):
+                raise BenchError('Invalid attempt list')
+            for attempt in ids:
+                identifier(attempt)
+            if len(set(ids)) != len(ids):
+                raise BenchError('Duplicate attempt ID')
         if 'version' not in index and 'archived' not in index:
             index['archived'] = False
         elif (type(index.get('archived')) is not bool or not isinstance(index.get('version'), str)
@@ -255,15 +328,13 @@ class Store:
         artifacts = result.get('artifacts')
         if not isinstance(artifacts, list) or not artifacts:
             raise BenchError('Invalid artifact manifest')
-        for a in artifacts:
-            if not isinstance(a, dict):
-                raise BenchError('Invalid artifact entry')
-            filename(a.get('name'))
-            if not isinstance(a.get('sha256'),str) or not re.fullmatch('[a-f0-9]{64}',a['sha256']):
-                raise BenchError('Invalid artifact hash')
-            if type(a.get('bytes')) is not int or not 0 <= a['bytes'] <= MAX_FILE:
-                raise BenchError('Invalid artifact size')
+        for entry in artifacts:
+            validate_file_entry(entry)
         return result
+
+    def catalog(self, query=''):
+        from .catalog import catalog
+        return catalog(self, query)
 
     def list(self):
         if not self.root.exists() and not self.root.is_symlink():
@@ -285,14 +356,33 @@ class Store:
         filename(name)
         with directory(self.root) as root, child_directory(root, project) as pfd:
             manifest = self._manifest(pfd, project, self._visible_index(pfd, project), revision)
-            entry = next((a for a in manifest['artifacts'] if a['name'] == name), None)
-            if entry is None:
-                raise BenchError('Artifact is not published')
             with child_directory(pfd, 'revisions') as revs, child_directory(revs, revision) as rfd:
-                data = read_bytes(rfd, name)
-        if len(data) != entry['bytes'] or hashlib.sha256(data).hexdigest() != entry['sha256']:
-            raise BenchError('Artifact integrity check failed')
-        return data, entry
+                return verified_file(rfd, manifest['artifacts'], name)
+
+    def attempts(self, project, revision):
+        from .attempts import read_attempts
+        return read_attempts(self, project, revision)
+
+    def attempt_page(self, project, revision, before=None):
+        from .attempts import read_page
+        return read_page(self, project, revision, before)
+
+    def attempt(self, project, revision, attempt):
+        from .attempts import read_entry
+        return read_entry(self, project, revision, attempt)
+
+    def attempt_file(self, project, revision, attempt, name):
+        from .attempts import read_entry
+        filename(name)
+        return read_entry(self, project, revision, attempt, name)
+
+    def record_attempt(self, project, revision, spec, source=None):
+        from .attempts import local_content
+        return self._record_attempt(project, revision, spec, local_content(spec, source))
+
+    def _record_attempt(self, project, revision, spec, content, *, expected=None):
+        from .attempts import record
+        return record(self, project, revision, spec, content, expected)
 
     def publish(self, spec, source):
         validate_spec(spec)
@@ -337,38 +427,6 @@ class Store:
                 index['version'] = uuid.uuid4().hex
                 index_bytes = encoded(index, compact=True)
                 with child_directory(pfd, 'revisions', create=True) as revs:
-                    try:
-                        os.stat(revision, dir_fd=revs, follow_symlinks=False)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        raise BenchError('Revision path already exists (possibly an unpublished orphan)')
-                    stage = '.stage-' + uuid.uuid4().hex
-                    installed = committed = False
-                    os.mkdir(stage, mode=0o700, dir_fd=revs)
-                    try:
-                        with child_directory(revs, stage) as staging:
-                            for name,data in content.items():
-                                write_bytes(staging, name, data)
-                            write_bytes(staging, 'manifest.json', manifest_bytes)
-                            os.fsync(staging)
-                        os.rename(stage, revision, src_dir_fd=revs, dst_dir_fd=revs)
-                        installed = True
-                        os.fsync(revs)
-                        replace_index(pfd, index_bytes)
-                        committed = True
-                        os.fsync(root)
-                    finally:
-                        if installed and not committed:
-                            try:
-                                index, _ = self._index(pfd, project)
-                                committed = revision in index['revisions']
-                            except FileNotFoundError:
-                                pass
-                            # If index reconciliation itself fails, retain the revision.
-                        if not committed and installed:
-                            shutil.rmtree(revision, dir_fd=revs)
-                        elif not installed:
-                            shutil.rmtree(stage, dir_fd=revs)
-
+                    install_record(pfd, revs, revision, content, manifest_bytes, index_bytes)
+                    os.fsync(root)
         return manifest

@@ -1,0 +1,41 @@
+.mesh-preview { min-width: 0; }
+.mesh-panes { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 18px; margin-top: 12px; }
+.mesh-pane { min-width: 0; overflow-wrap: anywhere; }
+.mesh-pane label { display: flex; align-items: center; font-size: 14px; font-weight: 600; }
+.mesh-pane select { min-width: 50%; flex: 1; text-overflow: ellipsis; }
+.mesh-pane select:disabled { opacity: 1; cursor: default; }
+.mesh-pane canvas {
+  display: block;
+  margin-top: 12px;
+  width: 100%;
+  height: clamp(270px, 43vh, 410px);
+  border: 1px solid #2b4250;
+  border-radius: 10px;
+  touch-action: none;
+  cursor: grab;
+}
+.mesh-pane canvas[hidden] { display: none; }
+.mesh-pane canvas:active { cursor: grabbing; }
+.mesh-pane p { margin: 10px 0 0; font-variant-numeric: tabular-nums; }
+.mesh-preview button[aria-pressed=true] { color: var(--mint); border-color: var(--mint); background: #113c34; }
+.mesh-preview:fullscreen { background: #111e28; overflow: auto; border: none; border-radius: 0; }
+.mesh-preview:fullscreen canvas { height: max(220px, calc(100dvh - 300px)); }
+@media (max-width: 760px) {
+  .mesh-panes { grid-auto-flow: row; }
+  .mesh-pane:not(:only-child) canvas { height: 220px; }
+}
+
+.mesh-geometry,.printer-fit { font-size:14px; font-variant-numeric:tabular-nums }
+.mesh-geometry:not(:empty),.printer-fit { margin-top:14px; border-top:1px solid var(--line); padding-top:12px }
+.mesh-measures,.build-fields,.build-fields label { display:flex; align-items:center; gap:10px }
+.mesh-measures,.build-fields { flex-wrap:wrap; margin-top:6px }
+.mesh-measures { justify-content:space-between; font-weight:600 }
+.mesh-measures button,.build-fields button { padding:6px 10px }
+.mesh-geometry p.muted,.printer-fit .muted { margin:4px 0; font-size:12px }
+.mesh-warning { color:#ffce93 }
+.mesh-topology:empty { display:none }
+.printer-fit summary { cursor:pointer; font-weight:600; color:var(--mint) }
+.build-fields label { gap:6px; font-size:13px }
+.build-fields input { width:6.5em; min-width:0; font:inherit; color:inherit; background:#0b131b; padding:7px; border-radius:6px; border:1px solid #3b5364 }
+.build-fields input:focus-visible,.printer-fit summary:focus-visible { outline:2px solid var(--mint); outline-offset:2px }
+.printer-fit-result { overflow-wrap:anywhere; margin:8px 0 0 }

@@ -1,0 +1,40 @@
+name: Test PrintBench
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Python store, CLI and HTTP tests
+        run: python3 -m unittest discover -s tests -v
+      - name: JavaScript unit tests
+        run: |
+          node --check web/app.js
+          node --test tests/*.test.mjs
+      - name: Chromium workflows
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" playwright@1.61.0
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node --test tests/browser/*.test.cjs
+      - name: Helm rendering and upgrade tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/helm-env"
+          "$RUNNER_TEMP/helm-env/bin/pip" install PyYAML
+          (
+            cd "$RUNNER_TEMP"
+            archive=helm-v3.18.3-linux-amd64.tar.gz
+            curl -fsSLO "https://get.helm.sh/$archive"
+            curl -fsSLO "https://get.helm.sh/$archive.sha256sum"
+            sha256sum -c "$archive.sha256sum"
+            tar -xzf "$archive" linux-amd64/helm
+          )
+          PATH="$RUNNER_TEMP/linux-amd64:$PATH" "$RUNNER_TEMP/helm-env/bin/python" -m unittest discover -s tests/deployment -v

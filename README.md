@@ -1,6 +1,6 @@
 # PrintBench
 
-PrintBench is a local library for 3D projects: immutable revisions, recorded check evidence, rotatable STL previews, and hash-verified downloads. It does not generate models, run slicers, or control printers. This checkout includes source, tests, a synthetic example, and an optional Hermes skill, not a populated library or a Hermes plugin.
+PrintBench is a local library for 3D projects: immutable revisions, recorded check evidence, linked multi-part STL previews, revision comparison, physical print history, and hash-verified downloads. It does not generate models, run slicers, or control printers. This checkout includes source, tests, a synthetic example, and an optional Hermes skill, not a populated library or a Hermes plugin.
 
 ## Run locally
 
@@ -66,9 +66,10 @@ Use a new revision ID for append. Set `etag` to the exact quoted value from a fr
 | `GET /manage/v1/projects/ID/state` | Current revision ID, archive flag and strong state `ETag`; no manifest or artifacts |
 | `PUT /manage/v1/projects/ID` with `If-None-Match: *` | Create with first immutable revision only |
 | Same `PUT` with the last observed `If-Match: "…"` | Append a new immutable revision only |
+| `PUT /manage/v1/projects/ID/revisions/REV/attempts` with the last observed `If-Match` | Append one physical print report and invalidate the previous project ETag for all writes |
 | `POST /manage/v1/projects/ID/archive` or `/restore` with `If-Match` | Atomically change visibility without moving the current revision or rewriting history |
 
-The `PUT` frame is `Content-Type: application/octet-stream` with one exact decimal `Content-Length`: 4-byte big-endian JSON byte count, then UTF-8 JSON `{"spec": {...}, "sizes": [...]}`, then full artifact bytes in `spec.artifacts` order. JSON is limited to 1 MiB and combined artifacts to 64 MiB; malformed framing, unsafe filenames, encodings, duplicate JSON keys, chunked bodies and `Expect` are rejected. The local CLI publication limit is unchanged. State-only requests have no body. A stale precondition returns `412`, missing precondition `428`, duplicate revision or conflicting state `409`. No write is automatically retried. A lost response is ambiguous: re-read state and verify the exact revision, statuses and hashes; never refresh a precondition and replay a stale operation automatically. An archived project is absent from ordinary list, detail, history, revision and download/HEAD paths; the management state endpoint exists for restore. Archiving is not recall of previously downloaded files or a read already in flight. No purge is provided.
+The `PUT` frame is `Content-Type: application/octet-stream` with one exact decimal `Content-Length`: 4-byte big-endian JSON byte count, then UTF-8 JSON `{"spec": {...}, "sizes": [...]}`, then full artifact bytes in `spec.artifacts` order (for print reports, use `spec.attachments` order or an empty sizes array if omitted). JSON is limited to 1 MiB and combined artifacts to 64 MiB; malformed framing, unsafe filenames, encodings, duplicate JSON keys, chunked bodies and `Expect` are rejected. The local CLI publication limit is unchanged. State-only requests have no body. A stale precondition returns `412`, missing precondition `428`, duplicate revision or conflicting state `409`. No write is automatically retried. A lost response is ambiguous: re-read state and verify the exact revision, statuses and hashes; never refresh a precondition and replay a stale operation automatically. An archived project is absent from ordinary list, detail, history, revision and download/HEAD paths; the management state endpoint exists for restore. Archiving is not recall of previously downloaded files or a read already in flight. No purge is provided.
 
 Reads do not wait for the writer lock: each project is read from one committed index snapshot and its immutable revision files. An overlapping read can finish from its earlier snapshot; requests started after archive commits cannot read the project. A list takes one snapshot per project, not a library-wide transaction. State ETags bind the complete committed index and project ID, including legacy indexes (not rewritten on read).
 
@@ -113,9 +114,71 @@ Artifacts must be regular files with safe basenames (letters, digits, dots, unde
 
 CLI successes are JSON on stdout; validation/filesystem failures are JSON on stderr with a nonzero exit. New content needs a new revision ID. If a write fails or is interrupted, check the exact revision with `get` before retrying; the commit may already be visible. Do not edit manifests or turn an existing revision into a different one.
 
+## Find a project
+
+The library searches current project names, IDs, revision IDs, tags, requirements and notes. Every word must match somewhere in the project. Combine the tag and published check filters with **Needs testing**, **Favorites** or sorting. Recent activity uses the later file modification time of the current revision manifest and its latest print report. Restoring files without preserving timestamps may reorder projects.
+
+Include an optional `"tags": ["functional", "electronics"]` in a publish spec. A revision accepts up to 24 unique tags using the project ID format. Publish a new revision to change them. Stars and printer dimensions are stored only in the current browser for this origin.
+
+A supplied PNG or JPEG takes priority. Otherwise, as a card comes into view the browser verifies and draws an isometric thumbnail of the first STL within the preview size limit. A failed preview leaves the project accessible. `GET /api/catalog?q=hinge` returns compact summaries and warnings. A damaged manifest can be skipped without losing the other cards. The original `list` command and `/api/projects` still return full current manifests and fail on unreadable entries.
+
+## Inspect parts and compare revisions
+
+Open a project and choose an STL from **Part**. Use the preset views, drag or press the arrow keys to orbit, and press Home to reset. The grid shows millimetres at the current zoom. Wireframe also shows rear edges. Fullscreen appears in supported browsers. Preview verification requires HTTPS or a secure local context such as localhost. Files, notes and reports remain accessible while the preview loads.
+
+Choose **Assembly (all parts)** to preview STLs together at their original coordinates. Files must share an origin. The 20 MiB and 50,000 triangle limits apply to the entire assembly. An unreadable part stops the assembly preview.
+
+The viewer reports surface area and measured bounds in assumed millimetres. It checks the declared dimensions within 0.1 mm on each axis, including reordered axes. A single part in a multi-part revision may differ from the whole project. Use **Check mesh** for edge, vertex and winding checks. The volume estimate requires one connected, closed, consistently wound shell and assumes no self-intersections. Exact vertex coordinates are used. **Printer fit** checks six axis permutations against the usable build volume you enter. It cannot account for diagonal placement, clearance, supports or slicing. These calculations never change published evidence.
+
+**Download revision ZIP** exports the exact manifest and every listed revision artifact, including recorded source paths, at `/api/projects/ID/revisions/REV/archive.zip`. Print reports and their attachments remain separate. The server checks all sizes and hashes before sending the ZIP. Allow approximately 258 MiB of temporary disk per simultaneous export. Each server accepts two at a time and closes stalled transfers after a 10-second socket write timeout. The Helm chart mounts a 600 MiB temporary volume at `/tmp`.
+
+With two or more published revisions, choose **Compare revisions**. The selected revision is on the right. Change either revision or swap them. The two panes start on the first shared STL filename when possible. Select parts independently and rotate or zoom either view to inspect both at the same scale. Parts are centered individually, so their relative assembly positions are not shown.
+
+The comparison highlights changes to declared dimensions, requirements, notes, check results and evidence. Files match by exact name and are compared by recorded SHA-256. Renames appear as a removal and an addition. The comparison does not infer geometric equivalence. Each revision's physical reports appear below the file comparison.
+
+## Record physical print attempts
+
+Use the CLI to append a report to any visible revision. The read-only browser shows 20 reports at a time, newest first. Choose **Load older reports** to continue. A damaged report appears under its ID as unreadable alongside healthy reports. Each report has its own ID and UTC recording time. Appending a report changes the project ETag while preserving the current revision, all revision manifests and their published physical checks.
+
+For a disposable library created with the synthetic example above, run:
+
+```sh
+python3 -m printbench --data "$demo/library" record-attempt sample --revision r1 --spec examples/attempt.json
+python3 -m printbench --data "$demo/library" attempts sample --revision r1
+```
+
+For your own report, adapt [examples/attempt.json](examples/attempt.json). Supply a unique `id` within that revision (1–64 lowercase letters, digits or hyphens, starting with a letter or digit), `printer`, `material`, `result` (`passed` or `failed`) and `feedback`. Optional fields are positive `layer_height_mm`, `infill_percent` from 0 to 100 and `attachments`, for example `["fit.jpg", "profile.ini"]`. For attachments, add `--source "$source"` pointing at the directory containing the files. The same safe basename rules apply, with up to 100 files and 64 MiB total per report. Photos and reports are readable by anyone with library read access. Archiving a project hides them too.
+
+Hosted clients use a fresh project ETag from `state` and the configured management mode. For example, in bearer mode:
+
+```sh
+python3 -m printbench.client --url "$management_origin" --token-file "$protected_file" record-attempt "$project" --revision "$revision" --match "$etag" --spec "$spec" --source "$source"
+python3 -m printbench.client --url "$read_origin" attempts "$project" --revision "$revision"
+python3 -m printbench.client --url "$read_origin" download "$project" --revision "$revision" --attempt "$attempt" fit.jpg --output "$new_file"
+```
+
+The full `attempts` command requires every report to be readable. The hosted client limits each response to 16 MiB. For a large history or to isolate damage, run `attempts "$project" --revision "$revision" --page` with the hosted client. The response contains `reports` in newest-first order and a `before` cursor. Pass the returned ID as `--page "$before"` to read the next 20 older records. Stop at a null cursor. The corresponding read paths are `GET /api/projects/ID/revisions/REV/attempt-pages` and `…/attempt-pages/BEFORE`. An unreadable report has only its indexed ID and `unavailable: true`.
+
+Read `GET /api/projects/ID/revisions/REV/attempts` for reports in commit order, `GET /api/projects/ID/revisions/REV/attempts/ATTEMPT` for one report, and `GET /api/projects/ID/revisions/REV/attempts/ATTEMPT/files/NAME` for a verified attachment. After an ambiguous write, inspect the exact report ID, fields and hashes before any new write. Reports cannot be overwritten. If an interrupted commit leaves an unindexed directory, PrintBench preserves its files and rejects reuse of that ID. Back up and inspect the store before deciding how to reconcile it.
+
+## Review and verify a library
+
+Run these read-only commands with the project and revision IDs from your library.
+
+```sh
+python3 -m printbench --data "$library" tasks
+python3 -m printbench --data "$library" diff "$project" --from r1 --to r2
+python3 -m printbench --data "$library" brief "$project" --revision r2
+python3 -m printbench --data "$library" verify
+```
+
+The first three also work with `python3 -m printbench.client --url "$read_origin"` and return JSON for Hermes. `tasks` and **Needs testing** flag any check that has not passed. For physical triage, the latest print report takes precedence over the published check when present. An unreadable latest report needs investigation. `diff` compares declared fields, check results, evidence and file hashes. `brief` collects requirements, failed reports, the latest pass, unavailable IDs and follow-up checks. Review the observations before attributing a failure to the design.
+
+Run local `verify` on an idle library or restored copy. It takes a shared lock, checks every indexed revision and report including archives, hashes the files and flags unexpected entries. It never repairs or deletes anything. The command reports JSON on stdout and exits nonzero on issues, including a missing or busy library. New writers wait while verification holds the lock. Verification checks consistency with the stored manifests, so keep a separate trusted backup.
+
 ## Back up and restore
 
-The library's `project.json` indexes, `revisions/` directories, manifests, and artifacts belong together. Back up the **whole library**, separately from this source checkout. Stop or otherwise quiesce all writers before copying. Use a new owned path on trusted backup storage; for example, after setting `backup_dir` to an unused absolute directory path:
+The library's `project.json` indexes, `revisions/` and `attempts/` directories, manifests, and artifacts belong together. Back up the **whole library**, separately from this source checkout. Stop or otherwise quiesce all writers before copying. Use a new owned path on trusted backup storage; for example, after setting `backup_dir` to an unused absolute directory path:
 
 ```sh
 mkdir -m 700 -- "$backup_dir" && cp -a -- "$library" "$backup_dir/library"
@@ -125,6 +188,7 @@ To verify or restore, copy the backup to a separate new directory (never on top 
 
 ```sh
 mkdir -m 700 -- "$restore_dir" && cp -a -- "$backup_dir/library" "$restore_dir/library"
+python3 -m printbench --data "$restore_dir/library" verify
 python3 -m printbench --data "$restore_dir/library" list
 python3 -m printbench --data "$restore_dir/library" get YOUR_PROJECT --revision YOUR_REVISION
 ```
@@ -137,11 +201,22 @@ The standalone app does not need Hermes. For the [bundled skill](skills/printben
 
 ## Tests
 
+The Test PrintBench workflow runs the Python, Node, Chromium and Helm suites on Linux for pushes and pull requests.
+
 ```sh
 python3 -m unittest discover -s tests -v
-node --test tests/viewer.test.mjs
+node --test tests/*.test.mjs
 node --check web/app.js
 python3 -m compileall -q printbench
 ```
 
 Node.js 22 is sufficient for these checks; it is not a runtime dependency. Tests use temporary files and ephemeral loopback ports, not the default library.
+
+The optional Chromium integration test exercises the real local CLI and HTTP server using a disposable library. Install its test-only dependencies outside the checkout:
+
+```sh
+deps=$(mktemp -d) || exit 1
+npm install --prefix "$deps" playwright@1.61.0
+"$deps/node_modules/.bin/playwright" install chromium
+NODE_PATH="$deps/node_modules" node --test tests/browser/*.test.cjs
+```

@@ -9,7 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from printbench.server import make_server
+from printbench.server import STATIC, WEB, make_server
 import test_store
 
 
@@ -72,8 +72,15 @@ class HTTPTests(unittest.TestCase):
         for supplied in ('wrong.example', 'BENCH.example', host + '.', host + ':80', '127.0.0.1'):
             with self.subTest(host=supplied):
                 self.assertEqual(self.request('/', headers={'Host': supplied, 'X-Forwarded-Host': host})[0], 403)
-        peer = HTTPConnection('127.0.0.1', self.server.server_port, timeout=5,
-                              source_address=('127.0.0.2', 0))
+        source = ('127.0.0.2', 0)
+        if sys.platform == 'darwin':
+            # macOS needs a configured alias to bind 127.0.0.2. Keep the real socket
+            # and substitute only the peer address supplied to the handler.
+            accept = self.server.get_request
+            self.enterContext(patch.object(self.server, 'get_request',
+                                           side_effect=lambda: (accept()[0], ('127.0.0.2', 0))))
+            source = None
+        peer = HTTPConnection('127.0.0.1', self.server.server_port, timeout=5, source_address=source)
         self.addCleanup(peer.close)
         for method, headers, status in [('GET', {}, 403), ('GET', {'Host': host}, 200), *(
                 (method, {'Host': host}, 405) for method in ('POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'))]:
@@ -102,8 +109,19 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('canonical', json.loads(result.stderr)['error'])
 
+    def test_container_includes_all_static_routes(self):
+        rules = (WEB.parent / '.dockerignore').read_text().splitlines()
+        self.assertIn('!web/', rules)
+        for name, _ in STATIC.values():
+            with self.subTest(asset=name):
+                self.assertIn('!web/' + name, rules)
+                self.assertTrue((WEB / name).is_file())
+
     def test_static_ui_and_tamper_refusal(self):
-        for path,expected in [('/',b'PrintBench'),('/app.js',b'fetch'),('/viewer.mjs',b'parseSTL'),('/style.css',b'@media')]:
+        for path,expected in [('/',b'PrintBench'),('/app.js',b'library.mjs'),('/api.mjs',b'fetch'),('/detail.mjs',b'renderPreview'),
+                              ('/library.mjs',b'library'),('/geometry.mjs',b'checkMesh'),('/viewer.mjs',b'parseSTL'),
+                              ('/style.css',b'@media'),('/preview.mjs',b'renderPreview'),
+                              ('/comparison.mjs',b'compareRevisions'),('/preview.css',b'.mesh-pane')]:
             status,headers,data = self.request(path)
             self.assertEqual(status,200)
             self.assertIn(expected,data)

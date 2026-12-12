@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from printbench.server import make_server
@@ -22,7 +23,7 @@ class ClientTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.store = Store(self.root / 'library')
         self.key = self.root / 'tls.key'
         self.cert = self.root / 'tls.crt'
@@ -72,6 +73,78 @@ class ClientTests(unittest.TestCase):
 
     def test_actual_entry_point_anonymous_opt_in_and_https_mutation(self):
         self.exercise_https_mutation(anonymous=True)
+
+    def test_attempt_https_history_and_attachment_integrity(self):
+        project = json.loads(Path('examples/sample.json').read_bytes())
+        (self.root / 'sample.txt').write_bytes(b'synthetic')
+        self.store.publish(project, self.root)
+        self.store.publish(dict(project, revision='r2'), self.root)
+        spec = self.root / 'attempt.json'
+        record = dict(id='fit1', printer='A1', material='PETG', result='failed', feedback='Too tight',
+                      infill_percent=15, layer_height_mm=0.2, attachments=['fit.jpg', 'settings.txt'])
+        spec.write_text(json.dumps(record))
+        (self.root / 'fit.jpg').write_bytes(b'synthetic photo')
+        (self.root / 'settings.txt').write_bytes(b'synthetic settings')
+        listener = make_server(self.store, 0, management_token_file=self.token)
+        listener.socket = self.tls.wrap_socket(listener.socket, server_side=True)
+        url = self.start(listener)
+        target = ('sample', '--revision', 'r1')
+        state = json.loads(self.client(url, 'state', 'sample').stdout)
+        write = ('record-attempt', *target, '--spec', str(spec), '--match', state['etag'])
+        self.assertIn('--source', self.client(url, *write).stderr)
+        upload = (*write, '--source', str(self.root))
+        self.assertNotEqual(self.client(url, *upload, auth=False).returncode, 0)
+        added = self.client(url, *upload)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        attempt = json.loads(added.stdout)
+        self.assertEqual(attempt['revision'], 'r1')
+        self.assertEqual([a['name'] for a in attempt['attachments']], record['attachments'])
+        for name in record['attachments']:
+            data, _ = self.store.attempt_file('sample', 'r1', 'fit1', name)
+            self.assertEqual(data, (self.root / name).read_bytes())
+        self.assertIn('412', self.client(url, *upload).stderr)
+        self.token.unlink()  # No credential file is required for history or verified downloads.
+        self.assertEqual(json.loads(self.client(url, 'attempts', *target).stdout), [attempt])
+        self.assertEqual(json.loads(self.client(url, 'attempts', 'sample', '--revision', 'r2').stdout), [])
+        for change in ({'project':'other'}, {'revision':'r2'}):
+            with patch.object(self.store, 'attempts', return_value=[dict(attempt, **change)]):
+                mismatch = self.client(url, 'attempts', *target)
+                self.assertIn('identity mismatch', mismatch.stderr)
+                self.assertEqual(mismatch.stdout, '')
+        dest = self.root / 'downloaded.jpg'
+        download = ('download', *target, 'fit.jpg', '--output', str(dest), '--attempt')
+        self.assertIn('404', self.client(url, *download, 'fit2').stderr)
+        # A bad sibling must not prevent verifying a healthy attachment.
+        self.store.record_attempt('sample', 'r1', dict(record, id='other', attachments=[]))
+        (self.store.root / 'sample/attempts/r1/other/manifest.json').write_text('damaged')
+        self.assertIn('409', self.client(url, 'attempts', *target).stderr)
+        page = json.loads(self.client(url, 'attempts', *target, '--page').stdout)
+        self.assertEqual(page['reports'], [{'id':'other', 'unavailable':True}, attempt])
+        older = json.loads(self.client(url, 'attempts', *target, '--page', 'other').stdout)
+        self.assertEqual(older, {'reports':[attempt], 'before':None})
+        with patch.object(self.store, 'attempt_file', return_value=(b'corrupted photo', attempt['attachments'][0])):
+            self.assertIn('does not match', self.client(url, *download, 'fit1').stderr)
+        self.assertFalse(dest.exists())
+        saved = self.client(url, *download, 'fit1')
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertNotEqual(self.client(url, *download, 'fit1').returncode, 0)
+        self.assertEqual(dest.read_bytes(), b'synthetic photo')
+        self.assertEqual(self.store.history('sample'), {'current': 'r2', 'revisions': ['r1', 'r2']})
+
+    def test_anonymous_attempt_without_attachments(self):
+        (self.root / 'sample.txt').write_bytes(b'synthetic')
+        self.store.publish(json.loads(Path('examples/sample.json').read_bytes()), self.root)
+        listener = make_server(self.store, 0, anonymous=True)
+        listener.socket = self.tls.wrap_socket(listener.socket, server_side=True)
+        url = self.start(listener)
+        spec = self.root / 'attempt.json'
+        spec.write_text(json.dumps(dict(id='fit1', printer='A1', material='PLA', result='passed', feedback='Fits')))
+        state = json.loads(self.client(url, '--anonymous', 'state', 'sample', auth=False).stdout)
+        added = self.client(url, '--anonymous', 'record-attempt', 'sample', '--revision', 'r1',
+                            '--spec', str(spec), '--match', state['etag'], auth=False)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertEqual(json.loads(added.stdout)['attachments'], [])
+        self.assertEqual(self.store.attempts('sample', 'r1'), [json.loads(added.stdout)])
 
     def exercise_https_mutation(self, *, anonymous):
         base = [sys.executable, '-m', 'printbench', '--data', str(self.store.root), 'serve', '--port', '0']

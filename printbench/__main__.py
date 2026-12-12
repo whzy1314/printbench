@@ -6,6 +6,7 @@ import signal
 import sys
 import threading
 
+from . import insights
 from .store import BenchError, Store, directory, read_json
 
 DEFAULT_DATA = Path.home() / '3d-projects/printbench-data'
@@ -50,12 +51,21 @@ def main():
         parser.add_argument('--data', type=Path, default=DEFAULT_DATA)
         commands = parser.add_subparsers(dest='command', required=True)
         commands.add_parser('list')
+        commands.add_parser('verify', help='audit indexed library content, including archived projects')
+        insights.add_commands(commands)
         get = commands.add_parser('get')
         get.add_argument('id')
         get.add_argument('--revision')
         publish = commands.add_parser('publish')
         publish.add_argument('--spec', type=Path, required=True)
         publish.add_argument('--source', type=Path, required=True)
+        for name in ('attempts', 'record-attempt'):
+            command = commands.add_parser(name)
+            command.add_argument('project')
+            command.add_argument('--revision', required=True)
+            if name == 'record-attempt':
+                command.add_argument('--spec', type=Path, required=True)
+                command.add_argument('--source', type=Path, help='required for attachments')
         serve = commands.add_parser('serve')
         serve.add_argument('--port', type=int, default=8765)
         serve.add_argument('--host', default=os.environ.get('PRINTBENCH_HOST'),
@@ -64,19 +74,29 @@ def main():
                            default=os.environ.get('PRINTBENCH_MANAGEMENT_TOKEN_FILE'))
         args = parser.parse_args()
         store = Store(args.data)
-        if args.command == 'list':
+        if args.command in insights.COMMANDS:
+            result = insights.run(store, args)
+        elif args.command == 'verify':
+            from .integrity import verify
+            result = verify(store)
+        elif args.command == 'list':
             result = store.list()
         elif args.command == 'get':
             result = store.get(args.id, args.revision)
-        elif args.command == 'publish':
+        elif args.command == 'attempts':
+            result = store.attempts(args.project, args.revision)
+        elif args.command in ('publish', 'record-attempt'):
             with directory(args.spec.absolute().parent) as fd:
                 spec = read_json(fd, args.spec.name)
-            result = store.publish(spec, args.source)
+            if args.command == 'publish':
+                result = store.publish(spec, args.source)
+            else:
+                result = store.record_attempt(args.project, args.revision, spec, args.source)
         else:
             serve_library(store, args)
             return 0
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
-        return 0
+        return 1 if args.command == 'verify' and not result['ok'] else 0
     except (BenchError, OSError, UnicodeError, json.JSONDecodeError) as exc:
         print(json.dumps({'error':str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

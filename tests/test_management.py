@@ -31,7 +31,7 @@ class ManagementTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.base = Path(tmp.name)
+        self.base = Path(tmp.name).resolve()
         self.source = self.base / 'source'
         self.source.mkdir()
         (self.source / 'tile.stl').write_bytes(b'CLI fixture')
@@ -78,6 +78,59 @@ class ManagementTests(unittest.TestCase):
     def cli(self, *args):
         return subprocess.run([sys.executable, '-m', 'printbench', '--data', str(self.store.root), *args],
                               capture_output=True, text=True, timeout=5)
+
+    def test_tags_publish_and_search_through_hosted_routes(self):
+        self.assertEqual(self.publish(spec=dict(self.spec, tags=['../unsafe']))[0], 400)
+        self.assertEqual(self.publish(spec=dict(self.spec, tags=['fixture']))[0], 201)
+        status, _, body = self.request(self.read, 'GET', '/api/catalog?q=fixture')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['projects'][0]['tags'], ['fixture'])
+        self.assertEqual(self.request(self.read, 'PUT', '/api/catalog')[0], 405)
+
+    def test_attempt_upload_reuses_writer_gates_and_requires_matching_state(self):
+        self.assertEqual(self.publish()[0], 201)
+        tag, _ = self.state()
+        path = PATH + '/revisions/r1/attempts'
+        spec = dict(id='run1', printer='A1', material='PLA', result='failed', feedback='Too tight',
+                    attachments=['fit.jpg'])
+        body = frame(spec)
+        headers = {'Content-Type': UPLOAD, 'If-Match': tag}
+        proof = self.start(server.make_server(self.store, 0, management_proof_file=self.token))
+        disabled = self.start(server.make_server(self.store, 0))
+        for listener, auth, status in ((disabled, AUTH, 405), (proof, AUTH, 403), (self.manage, {}, 401)):
+            self.assertEqual(self.request(listener, 'PUT', path, auth | headers, body)[0], status)
+        for method, url, supplied, data, expected in (
+            ('POST', path, headers, body, 405),
+            ('PUT', path, headers | {'Host': 'wrong.example'}, body, 403),
+            ('PUT', path, {'Content-Type': UPLOAD}, body, 428),
+            ('PUT', path, {'Content-Type': UPLOAD, 'If-None-Match': '*'}, body, 400),
+            ('PUT', path + '?ignored', headers, body, 404),
+            ('PUT', path.replace('r1', 'missing'), headers, body, 409),
+            ('PUT', path, headers, frame(spec, sizes=[]), 400),
+            ('PUT', path, headers, frame(spec, sizes=[6]), 400),
+            ('PUT', path, headers, frame(dict(spec, attachments=['../fit.jpg'])), 400),
+            ('PUT', path, headers, frame(dict(spec, feedback='bad\x00field')), 400),
+            ('PUT', path, headers, frame(dict(spec, revision='r2')), 400),
+            ('PUT', path, headers, frame(self.spec), 400),
+        ):
+            with self.subTest(method=method, path=url, status=expected):
+                self.assertEqual(self.manage_request(method, url, supplied, data)[0], expected)
+        with patch('printbench.management.read_token', side_effect=[TOKEN, 'b' * 64]):
+            self.assertEqual(self.manage_request('PUT', path, headers, body)[0], 401)
+        self.assertEqual(self.store.attempts('tile', 'r1'), [])
+        self.assertEqual(self.state()[0], tag)
+        self.assertEqual(self.manage_request('PUT', path, headers, body)[0], 201)
+        updated, state = self.state()
+        self.assertNotEqual(updated, tag)
+        self.assertEqual(state['current'], 'r1')
+        self.assertEqual(self.manage_request('PUT', path, headers, frame(dict(spec, id='run2')))[0], 412)
+        self.assertEqual(self.manage_request('PUT', path, headers | {'If-Match': updated}, body)[0], 409)
+        self.assertEqual(self.transition('archive', updated)[0], 200)
+        archived, _ = self.state()
+        self.assertEqual(self.manage_request('PUT', path, headers | {'If-Match': archived},
+                                             frame(dict(spec, id='run2')))[0], 409)
+        self.assertEqual(self.transition('restore', archived)[0], 200)
+        self.assertEqual([record['id'] for record in self.store.attempts('tile', 'r1')], ['run1'])
 
     def test_read_listener_and_credential_gates(self):
         disabled = self.start(server.make_server(self.store, 0))
@@ -275,7 +328,7 @@ class ManagementTests(unittest.TestCase):
                     return write(fd, name, data)
 
                 def stall_flush(fd):
-                    if flush and os.readlink(f'/proc/self/fd/{fd}').endswith('/tile/revisions'):
+                    if flush and os.path.samefile(fd, self.store.root / 'tile' / 'revisions'):
                         block()  # Revision renamed, but not yet committed in the index.
                     return fsync(fd)
 

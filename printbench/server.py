@@ -3,15 +3,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
-from urllib.parse import unquote, urlsplit
+import shutil
+import threading
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .store import BenchError, directory, read_bytes
 
+ZIP_WRITE_TIMEOUT = 10
 WEB = Path(__file__).resolve().parent.parent / 'web'
 HOSTNAME = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?')
 STATIC = {'/':('index.html','text/html; charset=utf-8'),
           '/app.js':('app.js','text/javascript; charset=utf-8'),
           '/viewer.mjs':('viewer.mjs','text/javascript; charset=utf-8'),
+          '/preview.mjs':('preview.mjs','text/javascript; charset=utf-8'),
+          '/comparison.mjs':('comparison.mjs','text/javascript; charset=utf-8'),
+          '/preview.css':('preview.css','text/css; charset=utf-8'),
+          '/api.mjs':('api.mjs','text/javascript; charset=utf-8'),
+          '/library.mjs':('library.mjs','text/javascript; charset=utf-8'),
+          '/detail.mjs':('detail.mjs','text/javascript; charset=utf-8'),
+          '/geometry.mjs':('geometry.mjs','text/javascript; charset=utf-8'),
           '/style.css':('style.css','text/css; charset=utf-8')}
 
 
@@ -25,9 +35,14 @@ def address(port, host):
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, data, content_type='application/json; charset=utf-8', extra=None):
+        self.send_headers(status, len(data), content_type, extra)
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
+    def send_headers(self, status, size, content_type, extra):
         self.send_response(status)
         self.send_header('Content-Type',content_type)
-        self.send_header('Content-Length',str(len(data)))
+        self.send_header('Content-Length',str(size))
         self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('Referrer-Policy','no-referrer')
@@ -35,8 +50,6 @@ class Handler(BaseHTTPRequestHandler):
         for key,value in (extra or {}).items():
             self.send_header(key,value)
         self.end_headers()
-        if self.command != 'HEAD':
-            self.wfile.write(data)
 
     def log_message(self, format, *args):
         pass  # No artifact contents or untrusted paths in server logs.
@@ -55,7 +68,31 @@ def make_server(store, port=8765, *, host=None, management_token_file=None, mana
     if proof and management_token_file is not None:
         raise BenchError('Proof mode and management writes are mutually exclusive')
 
+    exports = threading.BoundedSemaphore(2)
+
     class ReadHandler(Handler):
+
+        def download_zip(self, project, revision):
+            from .export import revision_zip
+            if not exports.acquire(blocking=False):
+                return self.reply(503, b'{"error":"ZIP export busy"}')
+            try:
+                with revision_zip(store, project, revision) as (stream, size):
+                    # Bound each send, including headers, without imposing a total
+                    # transfer deadline on a client that keeps making progress.
+                    prior = self.connection.gettimeout()
+                    self.connection.settimeout(min(prior, ZIP_WRITE_TIMEOUT) if prior else ZIP_WRITE_TIMEOUT)
+                    try:
+                        self.send_headers(200, size, 'application/zip', {
+                            'Content-Disposition':f'attachment; filename="{project}-{revision}.zip"'})
+                        if self.command != 'HEAD':
+                            shutil.copyfileobj(stream, self.wfile)
+                    except OSError:
+                        self.close_connection = True  # Never append JSON to a partial ZIP.
+                    finally:
+                        self.connection.settimeout(prior)
+            finally:
+                exports.release()
 
         def do_GET(self):
             hosts = self.headers.get_all('Host')
@@ -72,7 +109,16 @@ def make_server(store, port=8765, *, host=None, management_token_file=None, mana
                         data = read_bytes(fd,name)
                     return self.reply(200,data,content_type)
                 parts = path.strip('/').split('/')
-                if parts == ['api','projects']:
+                if parts == ['api','catalog']:
+                    query = urlsplit(self.path).query
+                    if re.search(r'%(?![0-9A-Fa-f]{2})', query):
+                        raise BenchError('Invalid percent encoding')
+                    params = parse_qs(query, errors='strict', max_num_fields=8)
+                    result = store.catalog(params.get('q', [''])[0])
+                elif (len(parts) == 6 and parts[:2] == ['api','projects']
+                      and parts[3] == 'revisions' and parts[5] == 'archive.zip'):
+                    return self.download_zip(parts[2],parts[4])
+                elif parts == ['api','projects']:
                     result = store.list()
                 elif len(parts) == 3 and parts[:2] == ['api','projects']:
                     result = store.get(parts[2])
@@ -80,9 +126,21 @@ def make_server(store, port=8765, *, host=None, management_token_file=None, mana
                     result = store.history(parts[2])
                 elif len(parts) == 5 and parts[:2] == ['api','projects'] and parts[3] == 'revisions':
                     result = store.get(parts[2],parts[4])
-                elif len(parts) == 7 and parts[:2] == ['api','projects'] and parts[3] == 'revisions' and parts[5] == 'files':
-                    name = parts[6]
-                    data,entry = store.artifact(parts[2],parts[4],name)
+                elif (len(parts) in (6, 7) and parts[:2] == ['api','projects']
+                      and parts[3] == 'revisions' and parts[5] == 'attempt-pages'):
+                    result = store.attempt_page(parts[2], parts[4], parts[6] if len(parts) == 7 else None)
+                elif len(parts) == 6 and parts[:2] == ['api','projects'] and parts[3] == 'revisions' and parts[5] == 'attempts':
+                    result = store.attempts(parts[2],parts[4])
+                elif len(parts) == 7 and parts[:2] == ['api','projects'] and parts[3] == 'revisions' and parts[5] == 'attempts':
+                    result = store.attempt(parts[2],parts[4],parts[6])
+                elif (parts[:2] == ['api','projects'] and len(parts) in (7, 9) and parts[3] == 'revisions'
+                      and ((len(parts) == 7 and parts[5] == 'files')
+                           or (len(parts) == 9 and parts[5] == 'attempts' and parts[7] == 'files'))):
+                    name = parts[-1]
+                    if len(parts) == 7:
+                        data,entry = store.artifact(parts[2],parts[4],name)
+                    else:
+                        data,entry = store.attempt_file(parts[2],parts[4],parts[6],name)
                     content_type = {'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg'}.get(Path(name).suffix.lower(),'application/octet-stream')
                     return self.reply(200,data,content_type,{
                         'Content-Disposition':f'attachment; filename="{name}"',

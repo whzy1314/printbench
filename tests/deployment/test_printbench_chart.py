@@ -70,6 +70,9 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(pod["containers"][0]["image"], IMAGE)
         self.assertNotIn("env", pod["containers"][0])
         self.assertNotIn("ports", pod["containers"][0])
+        self.assertIn('/api/catalog', pod['containers'][0]['readinessProbe']['exec']['command'][-1])
+        self.assertIn({"name":"exports", "emptyDir":{"sizeLimit":"600Mi"}}, pod["volumes"])
+        self.assertIn({"name":"exports", "mountPath":"/tmp"}, pod["containers"][0]["volumeMounts"])
         self.assertEqual(pod["volumes"][0]["persistentVolumeClaim"]["claimName"], "bench-library")
 
     def test_ingress_routes_one_host_to_its_release_without_changing_storage_or_probes(self):

@@ -22,7 +22,7 @@ class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.source = self.base / 'source'
         self.source.mkdir()
         (self.source / 'tile.stl').write_bytes(b'real bytes for storage testing')

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSTL, projectTriangles } from '../web/viewer.mjs';
+import {createHash} from 'node:crypto';
+import {parseSTL, projectTriangles, gridStep, VIEWS, MAX_PREVIEW_BYTES, STLViewer} from '../web/viewer.mjs';
+import {loadMesh, partLists} from '../web/preview.mjs';
 
 function binary() {
   const buffer = new ArrayBuffer(134);
@@ -39,4 +41,136 @@ test('malformed, empty, nonfinite, oversized and truncated STL reject',()=>{
   assert.throws(()=>parseSTL(nan));
   const large = binary(); new DataView(large).setUint32(80,1000000,true);
   assert.throws(()=>parseSTL(large));
+});
+
+test('STL selectors preserve order, ignore non-STLs and initially pair the same part', () => {
+  const project = (...names) => ({artifacts: names.map(name => ({name}))});
+  const a = project('drawing.svg', 'left.STL', 'notes.stl.txt', 'base.stl');
+  const b = project('right.stl', 'lid.stl', 'base.stl');
+  const [first, second] = partLists([a,b]);
+  assert.deepEqual(first.parts.map(p => p.name), ['left.STL', 'base.stl']);
+  assert.equal(first.initial, 1);
+  assert.equal(second.initial, 2);
+  assert.equal(partLists([a])[0].initial, 0);
+  assert.deepEqual(partLists([a, project('renamed.stl')]).map(l => l.initial), [0,0]);
+  assert.deepEqual(partLists([project('abc.pdf'), a])[0].parts, []);
+});
+
+test('preview only parses the selected verified revision artifact', async t => {
+  const project = {id:'case', revision:'r2'};
+  const data = binary();
+  const part = {name:'base.STL', bytes:data.byteLength, sha256:createHash('sha256').update(new Uint8Array(data)).digest('hex')};
+  const controller = new AbortController();
+  const {signal} = controller;
+  const mock = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, '/api/projects/case/revisions/r2/files/base.STL');
+    assert.equal(options.signal, signal);
+    return new Response(data);
+  });
+  await assert.rejects(loadMesh(project, {...part, bytes:MAX_PREVIEW_BYTES+1}, signal), /20 MiB/);
+  assert.equal(mock.mock.callCount(), 0);
+  assert.deepEqual((await loadMesh(project, part, signal)).dimensions, [30,20,3]);
+  await assert.rejects(loadMesh(project, {...part, sha256:'0'.repeat(64)}, signal), /hash mismatch/);
+  await assert.rejects(loadMesh(project, {...part, bytes:50}, signal), /size mismatch/);
+  mock.mock.mockImplementationOnce(async () => new Response(null, {status:409}));
+  await assert.rejects(loadMesh(project, part, signal), /integrity or download/);
+  // A superseded request may finish downloading before its abort takes effect.
+  controller.abort();
+  await assert.rejects(loadMesh(project, part, signal), {name:'AbortError'});
+});
+
+test('standard views use +Z up in front and side, +Y up on top', () => {
+  const mesh = {triangles:[[[0,0,0],[1,2,3],[2,4,1]]], dimensions:[2,4,3], center:[0,0,0]};
+  for (const [name, point] of [['Front',[51,47]], ['Side',[52,47]], ['Top',[51,48]]]) {
+    const [projection] = projectTriangles(mesh, ...VIEWS[name], 1, 100, 100, 80, true);
+    assert.deepEqual(projection.points[1], point);
+  }
+});
+
+test('wireframe includes rear faces and solid view culls them', () => {
+  const mesh = parseSTL(binary());
+  mesh.triangles.push([...mesh.triangles[0]].reverse());
+  const params = [mesh, ...VIEWS.Top, 1, 300, 300, 40];
+  assert.equal(projectTriangles(...params).length, 1);
+  assert.equal(projectTriangles(...params, true).length, 2);
+});
+
+test('comparison uses one physical scale even when selected parts have different sizes', () => {
+  const mesh = parseSTL(binary());
+  const smaller = {...mesh, triangles:mesh.triangles.map(t=>t.map(v=>v.map(x=>x/2))),
+    dimensions:mesh.dimensions.map(x=>x/2), center:mesh.center.map(x=>x/2)};
+  const span = Math.hypot(...mesh.dimensions);
+  function width(part, zoom) {
+    const [t] = projectTriangles(part, ...VIEWS.Top, zoom, 500, 400, span);
+    return t.points[1][0] - t.points[0][0];
+  }
+  assert.ok(Math.abs(width(mesh,1)/width(smaller,1)-2) < 1e-10);
+  assert.equal(width(smaller,2), width(mesh,1));
+});
+
+test('grid uses mm intervals that stay readable at different zoom scales', () => {
+  for (const [scale, expected] of [[30,1], [20,2], [7,5], [4,10], [60,0.5], [0.1,500]]) {
+    assert.equal(gridStep(scale), expected);
+    assert.ok(gridStep(scale) * scale >= 28);
+  }
+});
+
+test('ASCII and binary parser enforce triangle and size limits', () => {
+  const ascii = new TextEncoder().encode('solid a\n' + 'vertex 0 0 1\n'.repeat(50000*3+1) + 'endsolid a');
+  assert.throws(() => parseSTL(ascii.buffer), /50,000/);
+  const data = new ArrayBuffer(84 + 50001*50);
+  new DataView(data).setUint32(80,50001,true);
+  assert.throws(() => parseSTL(data), /50,000/);
+  assert.throws(() => parseSTL(new ArrayBuffer(MAX_PREVIEW_BYTES+1)), /20 MiB/);
+});
+
+test('either canvas drives both cameras, coalesces frames and releases listeners on teardown', t => {
+  const canvases = [new EventTarget(), new EventTarget()];
+  let pending;
+  const previous = new Map();
+  const mockGlobals = {
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame(fn) {
+      assert.equal(pending, undefined);
+      pending = fn;
+      return 1;
+    },
+    cancelAnimationFrame() { pending = undefined; },
+  };
+  for (const [key, value] of Object.entries(mockGlobals)) {
+    previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    globalThis[key] = value;
+  }
+  t.after(() => {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  });
+  const viewer = new STLViewer(canvases);
+  const rendered = [];
+  viewer.draw = (canvas, mesh, span) => rendered.push([canvas, viewer.yaw, viewer.pitch, viewer.zoom, span]);
+  const mesh = parseSTL(binary());
+  viewer.setMesh(canvases[0], mesh);
+  viewer.setMesh(canvases[1], {...mesh, dimensions:[0,0,60]});
+  const key = (index, name) => canvases[index].dispatchEvent(Object.assign(new Event('keydown'), {key:name}));
+  key(1, 'ArrowLeft');
+  viewer.zoomBy(10);
+  function flush() {
+    const fn = pending;
+    pending = undefined;
+    fn();
+    return rendered.splice(0);
+  }
+  const [yaw, pitch] = VIEWS.Isometric;
+  assert.deepEqual(flush(), canvases.map(c => [c, yaw-0.2, pitch, 3, 60]));
+  key(0, 'Home');
+  assert.deepEqual(flush(), canvases.map(c => [c, yaw, pitch, 1, 60]));
+  viewer.setMesh(canvases[1], null);
+  assert.deepEqual(flush(), [[canvases[0], yaw, pitch, 1, Math.hypot(...mesh.dimensions)]]);
+  viewer.view('Side');
+  viewer.destroy();
+  key(1, 'Home');
+  assert.equal(viewer.yaw, VIEWS.Side[0]);
+  assert.equal(pending, undefined);
 });

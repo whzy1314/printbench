@@ -15,13 +15,15 @@ import time
 from typing import cast
 import unicodedata
 
+from .attempts import validate_attempt
 from .server import Handler
 from .store import (BenchError, MAX_FILE, MAX_JSON, VERSION, StateChanged,
                     child_directory, directory, validate_spec)
 
 MANAGEMENT_ROOT = '/manage/v1/'
 PREFIX = MANAGEMENT_ROOT + 'projects/'
-ROUTE = re.compile(PREFIX + r'([a-z0-9][a-z0-9-]{0,63})(?:/(state|archive|restore))?')
+ID_SEGMENT = r'[a-z0-9][a-z0-9-]{0,63}'
+ROUTE = re.compile(PREFIX + rf'({ID_SEGMENT})(?:/(state|archive|restore)|/revisions/({ID_SEGMENT})/attempts)?')
 TOKEN = re.compile(rb'[a-f0-9]{64}\n?')
 PROOF_HEADER_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n]*\r\n")
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
@@ -242,7 +244,7 @@ def management_handler(base: type[Handler], store, credential, *, host=None, pro
             self.connection.settimeout(SOCKET_TIMEOUT)
             return chunks
 
-        def upload(self, length, project):
+        def upload(self, length, project, *, attempt=False):
             if (length is None or length < 5 or self.header('Content-Type') != 'application/octet-stream'):
                 raise RequestError(400, 'Expected a length-delimited PrintBench upload')
             deadline = time.monotonic() + 60
@@ -254,14 +256,19 @@ def management_handler(base: type[Handler], store, credential, *, host=None, pro
                 if not isinstance(meta, dict) or set(meta) != {'spec', 'sizes'}:
                     raise ValueError('Invalid metadata fields')
                 spec, sizes = meta['spec'], meta['sizes']
-                validate_spec(spec)
-                if spec['id'] != project:
-                    raise ValueError('Project identity mismatch')
-                text = [spec['name'], spec['notes'], *spec['requirements']]
+                if attempt:
+                    validate_attempt(spec)
+                    names = spec.get('attachments', [])
+                    text = [spec['printer'], spec['material'], spec['feedback']]
+                else:
+                    validate_spec(spec)
+                    if spec['id'] != project:
+                        raise ValueError('Project identity mismatch')
+                    names = spec['artifacts']
+                    text = [spec['name'], spec['notes'], *spec['requirements']]
                 if any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs') and c not in '\t\n\r'
                        for field in text for c in field):
                     raise ValueError('Invalid control character in metadata')
-                names = spec['artifacts']
                 if (not isinstance(sizes, list) or len(sizes) != len(names)
                         or any(type(size) is not int or not 0 <= size <= MAX_FILE for size in sizes)
                         or sum(sizes) != length - 4 - meta_length):
@@ -299,7 +306,9 @@ def management_handler(base: type[Handler], store, credential, *, host=None, pro
                 length = int(raw_length) if raw_length is not None else None
                 if length is not None and length > MAX_BODY:
                     raise RequestError(413, 'Upload too large')
-                project, action = route.groups()
+                project, action, revision = route.groups()
+                if revision is not None:
+                    action = 'attempts'
                 if proof:
                     if action != 'state' or self.command != 'GET':
                         raise RequestError(403, 'Only the state probe is enabled')
@@ -323,10 +332,10 @@ def management_handler(base: type[Handler], store, credential, *, host=None, pro
                         sys.stderr.flush()
                         return self.denied(**{'X-PrintBench-Retired-Proof-Receipt': receipt})
                     return self.denied()
-                allowed_method = {None: 'PUT', 'state': 'GET', 'archive': 'POST', 'restore': 'POST'}[action]
+                allowed_method = {None: 'PUT', 'attempts': 'PUT', 'state': 'GET', 'archive': 'POST', 'restore': 'POST'}[action]
                 if self.command != allowed_method:
                     return self.result(405, {'error': 'Method not allowed'}, Allow=allowed_method)
-                if action is not None and length not in (None, 0):
+                if allowed_method != 'PUT' and length not in (None, 0):
                     raise RequestError(400, 'Unexpected request body')
                 if action == 'state':
                     version, state = store.state(project)
@@ -343,10 +352,13 @@ def management_handler(base: type[Handler], store, credential, *, host=None, pro
                     raise RequestError(428, 'Project precondition required')
                 else:
                     raise RequestError(400, 'Invalid project precondition')
-                if action is None:
-                    spec, content = self.upload(length, project)
+                if allowed_method == 'PUT':
+                    spec, content = self.upload(length, project, attempt=action == 'attempts')
                     self.check_upload_credential()
-                    manifest = store._publish(spec, content, 'PrintBench management API', expected=expected)
+                    if action == 'attempts':
+                        manifest = store._record_attempt(project, revision, spec, content, expected=expected)
+                    else:
+                        manifest = store._publish(spec, content, 'PrintBench management API', expected=expected)
                     return self.result(201, manifest)
                 version, state = store.set_archived(project, action == 'archive', expected)
                 return self.result(200, state, ETag=f'"{version}"')

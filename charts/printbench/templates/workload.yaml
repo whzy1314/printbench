@@ -119,6 +119,7 @@ spec:
           volumeMounts:
             - name: library
               mountPath: /data
+            - {name: exports, mountPath: /tmp}
             {{- if $secretName }}
             - {name: management-token, mountPath: /run/printbench/token, readOnly: true}
             {{- end }}
@@ -130,7 +131,7 @@ spec:
                 - >-
                   import os, urllib.request as u;
                   os.close(os.open('/data/library', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW));
-                  u.urlopen(u.Request('http://127.0.0.1:8765/api/projects', method='HEAD'), timeout=3).close()
+                  u.urlopen(u.Request('http://127.0.0.1:8765/api/catalog', method='HEAD'), timeout=3).close()
             timeoutSeconds: 5
             periodSeconds: 15
           livenessProbe:
@@ -151,6 +152,8 @@ spec:
         - name: library
           persistentVolumeClaim:
             claimName: {{ .Release.Name }}-library
+        - name: exports
+          emptyDir: {sizeLimit: 600Mi}
         {{- if $secretName }}
         - name: management-token
           secret:

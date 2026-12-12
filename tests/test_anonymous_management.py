@@ -40,7 +40,7 @@ class AnonymousManagementTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.store = Store(Path(temp.name) / 'library')
+        self.store = Store(Path(temp.name).resolve() / 'library')
         self.spec = json.loads(Path('examples/sample.json').read_bytes())
         self.body = frame(self.spec)
         self.headers = {'Content-Type': 'application/octet-stream', 'If-None-Match': '*'}
