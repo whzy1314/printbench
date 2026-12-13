@@ -13,7 +13,7 @@ function checkState(p) {
 
 const needsTesting=p=>checkState(p)!=='passed';
 
-// Only download STL bytes for visible cards. Keep at most two previews in flight.
+// Only download model bytes for visible cards. Keep at most two previews in flight.
 function thumbnailQueue() {
   const jobs=new Map(), pending=new Set();
   let active=0;
@@ -37,12 +37,13 @@ function thumbnailQueue() {
     }
   }
   async function draw(node,p) {
-    const mesh=await loadMesh(p,p.stl,AbortSignal.timeout(30000));
+    const part=p.stl || p.three_mf;
+    const mesh=await loadMesh(p,part,AbortSignal.timeout(30000));
     const canvas=el('canvas');
     canvas.width=720;
     canvas.height=420;
     canvas.setAttribute('role','img');
-    canvas.setAttribute('aria-label','Isometric preview of '+p.stl.name);
+    canvas.setAttribute('aria-label','Isometric preview of '+part.name);
     const colors=[COLORS.Jade,COLORS.Sky,COLORS.Iris,COLORS.Amber,COLORS.Rose];
     const color=colors[Array.from(p.id).reduce((sum,c)=>sum+c.charCodeAt(0),0)%colors.length];
     const args=[mesh,...VIEWS.Isometric,1.22,canvas.width,canvas.height];
@@ -50,11 +51,11 @@ function thumbnailQueue() {
     const ctx=canvas.getContext('2d');
     if(triangles.length) paintTriangles(ctx,triangles,false,color);
     else paintTriangles(ctx,projectTriangles(...args,undefined,true),true,color);
-    node.replaceChildren(canvas,el('span',p.stl.name,'part-caption'));
+    node.replaceChildren(canvas,el('span',part.name,'part-caption'));
   }
   return (node,p)=>{
-    if(!p.stl) {
-      node.replaceChildren(icon('file-box',38),el('span',p.part_count?'Preview exceeds size limit':'No STL supplied'));
+    if(!p.stl && !p.three_mf) {
+      node.replaceChildren(icon('file-box',38),el('span',p.part_count?'Preview exceeds size limit':'No preview model'));
       return;
     }
     node.textContent='Loading preview…';
@@ -169,7 +170,7 @@ function favoritesSet(){
   return new Set();
 }
 
-export async function library(params){
+export async function library(params,publishing){
   const search=document.querySelector('input[name=q]');
   const limitQuery=value=>Array.from(value).slice(0,256).join('');
   if(!search.value) search.value=limitQuery(params.get('q')||'');
@@ -209,8 +210,8 @@ export async function library(params){
       }else if(catalog.warnings.length){
         nodes.push(empty('No readable projects','Check the library warnings before publishing new revisions.'));
       }else{
-        const welcome=empty('No projects yet','Publish your first revision with the CLI or prepare a project from a PrintBench ZIP.');
-        const inspect=link('Inspect a project ZIP','/?view=import','button primary');
+        const welcome=empty('No projects yet','Start with your model files or restore an exported project.');
+        const inspect=link('Inspect a project ZIP','/?view=import&zip=1','button');
         inspect.prepend(icon('file-archive',16));
         welcome.append(inspect);
         nodes.push(welcome);
@@ -324,6 +325,9 @@ export async function library(params){
   }
   changeView(preference('view','grid')==='list'?'list':'grid');
   controls.append(open,switcher);
+  const create=link(publishing?'New project':'Prepare project','/?view=import','button primary');
+  create.prepend(icon('plus',16));
+  controls.append(create);
   const active=el('div',undefined,'active-filters');
   const clear=el('button','Clear filters','clear');
   clear.onclick=()=>{

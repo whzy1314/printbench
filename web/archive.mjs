@@ -103,25 +103,30 @@ function projectSpec(manifest, entries) {
   return {id, revision, name, notes, dimensions_mm, requirements, artifacts:[...names], status, status_evidence, tags, thumbnail};
 }
 
-export async function inspectArchive(file) {
+export async function inspectArchive(archive, retainFiles = false) {
   requireArchive(globalThis.crypto?.subtle, 'Use HTTPS or localhost to check artifact hashes.');
-  const entries = await members(file);
+  const entries = await members(archive);
   async function checked(name) {
     const {offset, size, crc} = entries.get(name);
-    const {bytes} = await read(file, offset, size);
+    const {bytes} = await read(archive, offset, size);
     requireArchive(crc32(bytes) === crc, 'ZIP checksum mismatch for ' + name + '.');
     return bytes;
   }
   const manifest = JSON.parse(decoder.decode(await checked('manifest.json')));
   const spec = projectSpec(manifest, entries);
   let preview;
+  // Snapshot only publishable exports. A disk-backed slice may change or
+  // become unreadable between verification and the user's restore action.
+  const size = manifest.artifacts.reduce((sum, file) => sum + file.bytes, 0);
+  const files = retainFiles && size <= 64 * MiB ? [] : null;
   for (const file of manifest.artifacts) {
     const bytes = await checked(file.name);
     const digest = await crypto.subtle.digest('SHA-256', bytes);
     const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
     requireArchive(hash === file.sha256, 'SHA-256 mismatch for ' + file.name + '.');
-    if (!preview && /\.stl$/i.test(file.name) && file.bytes <= 20 * MiB)
+    if (files) files.push(new File([bytes], file.name));
+    if (!preview && /\.(stl|3mf)$/i.test(file.name) && file.bytes <= 20 * MiB)
       preview = {name:file.name, buffer:bytes.buffer};
   }
-  return {spec, preview};
+  return {spec, preview, files};
 }

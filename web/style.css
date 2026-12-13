@@ -38,7 +38,7 @@ a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; text-underline-offset: 3px; }
 svg { flex-shrink: 0; vertical-align: middle; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
-button, select, input, .button {
+button, select, input, textarea, .button {
   font: inherit;
   color: var(--text);
   padding: 8px 12px;
@@ -324,6 +324,9 @@ body:has(dialog[open]) { overflow: hidden; }
   .filters, #commands { margin: auto 0 0; width: 100%; max-width: 100%; border-radius: 18px 18px 0 0; padding: 16px; }
   .flag-buttons button, .filter-footer button { padding-inline: 8px; }
   #notice { width: max-content; max-width: 90%; }
+}
+@media (max-width: 520px) {
+  .library-actions .primary { flex-basis: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }

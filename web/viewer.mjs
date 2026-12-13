@@ -1,6 +1,16 @@
 export const MAX_PREVIEW_BYTES = 20 * 1024 * 1024;
 const MAX_TRIANGLES = 50000;
 
+// Local selections are Files. Verified downloads and ZIP entries are already in memory.
+export async function parseModel(name, data) {
+  if ((data.size ?? data.byteLength) > MAX_PREVIEW_BYTES) throw Error('Preview limit: 20 MiB');
+  if (/\.3mf$/i.test(name)) {
+    const {parse3MF} = await import('./three-mf.mjs');
+    return parse3MF(data instanceof Blob ? data : new Blob([data]));
+  }
+  return parseSTL(data instanceof ArrayBuffer ? data : await data.arrayBuffer());
+}
+
 export function parseSTL(buffer) {
   if (!(buffer instanceof ArrayBuffer) || buffer.byteLength > MAX_PREVIEW_BYTES) throw Error('Preview limit: 20 MiB');
   let triangles = [];

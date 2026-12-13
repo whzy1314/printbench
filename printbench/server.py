@@ -25,6 +25,8 @@ STATIC = {'/':('index.html','text/html; charset=utf-8'),
           '/icons.mjs':('icons.mjs','text/javascript; charset=utf-8'),
           '/journal-data.mjs':('journal-data.mjs','text/javascript; charset=utf-8'),
           '/journal.mjs':('journal.mjs','text/javascript; charset=utf-8'),
+          '/three-mf.mjs':('three-mf.mjs','text/javascript; charset=utf-8'),
+          '/upload.mjs':('upload.mjs','text/javascript; charset=utf-8'),
           '/tools.mjs':('tools.mjs','text/javascript; charset=utf-8'),
           '/archive.mjs':('archive.mjs','text/javascript; charset=utf-8'),
           '/detail.css':('detail.css','text/css; charset=utf-8'),
@@ -119,7 +121,10 @@ def make_server(store, port=8765, *, host=None, management_token_file=None, mana
                         data = read_bytes(fd,name)
                     return self.reply(200,data,content_type)
                 parts = path.strip('/').split('/')
-                if parts == ['api','catalog']:
+                if parts == ['api','capabilities']:
+                    # Loopback probes on hosted instances can read but cannot manage.
+                    result = {'publish': anonymous and (host is None or canonical)}
+                elif parts == ['api','catalog']:
                     query = urlsplit(self.path).query
                     if re.search(r'%(?![0-9A-Fa-f]{2})', query):
                         raise BenchError('Invalid percent encoding')

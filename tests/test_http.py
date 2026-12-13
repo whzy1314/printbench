@@ -34,6 +34,23 @@ class HTTPTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
+    def test_browser_publishing_requires_anonymous_management_and_writable_host(self):
+        secret = self.base / 'token'
+        secret.write_text('a' * 64)
+        secret.chmod(0o600)
+        for options in ({}, {'management_token_file': secret}, {'management_proof_file': secret},
+                        {'anonymous': True}, {'host': 'bench.example', 'anonymous': True}):
+            with self.subTest(mode=list(options)):
+                with patch('printbench.server.ThreadingHTTPServer',
+                           side_effect=lambda addr, handler: ThreadingHTTPServer(('127.0.0.1', 0), handler)):
+                    self.start(make_server(self.store, 0, **options))
+                status, _, data = self.request('/api/capabilities')
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(data), {'publish': options == {'anonymous': True}})
+                if 'host' in options:
+                    status, _, data = self.request('/api/capabilities', headers={'Host': 'bench.example'})
+                    self.assertEqual(json.loads(data), {'publish': True})
+
     def test_api_and_hash_verified_download(self):
         status,headers,data = self.request('/api/projects')
         self.assertEqual(status,200)

@@ -161,7 +161,7 @@ function timeline(p, history, read) {
   return section;
 }
 
-export async function detail(id, revision, compare) {
+export async function detail(id, revision, compare, publishing) {
   const base = '/api/projects/' + enc(id);
   const history = await api(base + '/history');
   const current = revision || history.current;
@@ -185,6 +185,7 @@ export async function detail(id, revision, compare) {
   }
   const zip = action('Download revision ZIP', 'download', base + '/revisions/' + enc(current) + '/archive.zip', 'button primary zip');
   zip.download = id + '-' + current + '.zip';
+  if (publishing) bar.append(action('Add revision', 'plus', '/?view=import&append=' + enc(id)));
   bar.append(zip);
   title.append(bar);
   const tags = el('div', undefined, 'detail-tags');

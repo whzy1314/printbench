@@ -192,7 +192,9 @@ export function printers() {
   }
 }
 
-function publishInstructions(spec) {
+export {page, button, saved};
+
+export function publishInstructions(spec, fromZip = false) {
   const section = el('section', undefined, 'panel publish-instructions');
   const command = 'python3 -m printbench --data "/path/to/library" publish --spec "/path/to/spec.json" --source "/path/to/artifacts"';
   const json = JSON.stringify(spec, null, 2);
@@ -202,7 +204,8 @@ function publishInstructions(spec) {
   buttons.append(button('Copy spec', 'copy', async () => { if (!await copyText(json)) details.open = true; }),
     button('Copy command', 'copy', () => copyText(command)));
   section.append(el('h2', 'Publish from the command line'),
-    el('p', 'If you have write access, review the source and extract trusted artifacts to an empty directory. Save the spec separately as spec.json. Choose a new revision ID if this one already exists.'),
+    el('p', (fromZip ? 'Extract trusted artifacts to an empty directory. ' : 'Use the filenames listed in the spec. ') +
+      'Save the spec separately as spec.json. Choose a new revision ID if this one already exists.'),
     details, el('p', 'From the PrintBench checkout, replace the paths below and run the command.'), el('pre', command), buttons);
   return section;
 }
@@ -216,11 +219,11 @@ async function showArchive({spec, preview}, area) {
   const card = el('article', undefined, 'panel archive-project');
   card.append(el('p', spec.id + ' · ' + spec.revision, 'eyebrow'), el('h2', spec.name),
     el('p', spec.dimensions_mm.join(' × ') + ' mm'), statuses(spec), el('p', spec.notes), files);
-  area.replaceChildren(card, publishInstructions(spec));
+  area.replaceChildren(card, publishInstructions(spec, true));
   if (!preview) return;
-  const {parseSTL, STLViewer} = await import('./viewer.mjs');
+  const {parseModel, STLViewer} = await import('./viewer.mjs');
   let mesh;
-  try { mesh = parseSTL(preview.buffer); }
+  try { mesh = await parseModel(preview.name, preview.buffer); }
   catch {
     card.append(el('p', 'No 3D preview available for ' + preview.name + '.', 'muted'));
     return;
@@ -235,8 +238,9 @@ async function showArchive({spec, preview}, area) {
   return viewer;
 }
 
-export function importProject() {
-  const area = page('Import project', 'Inspect a revision ZIP locally and prepare its publication spec. The browser never uploads your files.');
+export function importArchive(restore, initialFile) {
+  const area = page('Import ZIP', 'Check a PrintBench export on this device before restoring a project.');
+  area.firstChild.append(link('Start with individual files', '/?view=import'));
   const drop = el('section', undefined, 'archive-drop');
   const picker = el('input');
   picker.type = 'file';
@@ -264,8 +268,9 @@ export function importProject() {
     message('Checking ' + file.name + '…');
     try {
       const {inspectArchive} = await import('./archive.mjs');
-      const archive = await inspectArchive(file);
+      const archive = await inspectArchive(file, !!restore);
       viewer = await showArchive(archive, result);
+      if (restore) result.prepend(restore(archive, drop));
       drop.classList.add('has-file');
       label.textContent = file.name;
       message('Artifact hashes verified against the included manifest. Confirm the source before publishing.');
@@ -294,4 +299,5 @@ export function importProject() {
   drop.append(icon('file-archive', 38), label,
     el('p', 'Use the ZIP downloaded from a project revision.', 'muted'), choose, picker);
   area.append(drop, status, result);
+  if (initialFile) inspect([initialFile]);
 }

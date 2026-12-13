@@ -68,8 +68,13 @@ for(const {key,name,glyph,url} of pages){
   nav.append(item);
 }
 const local=el('div',undefined,'workspace-info');
-local.append(icon('hard-drive'),el('span','Read-only library'));
-local.title='No printer connection. Publish with the CLI.';
+const publishing = isSecureContext
+  ? api('/api/capabilities',{redirect:'error',signal:AbortSignal.timeout(5000)}).then(c => c.publish === true).catch(() => false)
+  : Promise.resolve(false);
+publishing.then(enabled => {
+  local.append(icon('hard-drive'),el('span',enabled?'Publishing enabled':'Read-only library'));
+  local.title=enabled?'Publish projects and revisions here.':'Browser publishing is disabled.';
+});
 sidebar.append(local);
 topbar.prepend(toggle);
 search.before(icon('search'));
@@ -143,16 +148,19 @@ try {
   if(title) document.title=title+' · PrintBench';
   if(view==='project'){
     const {detail}=await import('./detail.mjs');
-    await detail(params.get('project'),params.get('revision'),params.get('compare'));
+    await detail(params.get('project'),params.get('revision'),params.get('compare'),await publishing);
   }else if(view==='history'){
     const {journal}=await import('./journal.mjs');
     await journal();
-  }else if(['printers','settings','import'].includes(view)){
-    const {printers,settings,importProject}=await import('./tools.mjs');
-    await ({printers,settings,import:importProject})[view]();
+  }else if(view==='import'){
+    const {importProject}=await import('./upload.mjs');
+    await importProject(params,await publishing);
+  }else if(['printers','settings'].includes(view)){
+    const {printers,settings}=await import('./tools.mjs');
+    await ({printers,settings})[view]();
   }else{
     const {library}=await import('./library.mjs');
-    await library(params);
+    await library(params,await publishing);
   }
 } catch(error) {
   app.replaceChildren(el('h1','Unable to load workspace'),el('p',error.message),link('Return to library','/'));

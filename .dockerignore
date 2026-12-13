@@ -16,6 +16,8 @@
 !web/icons.mjs
 !web/journal.mjs
 !web/tools.mjs
+!web/upload.mjs
+!web/three-mf.mjs
 !web/archive.mjs
 !web/detail.css
 !web/tools.css

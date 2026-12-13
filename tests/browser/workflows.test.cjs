@@ -19,7 +19,7 @@ function tetrahedron(size) {
 
 const longestRevision = 'x'.repeat(64);
 
-function fixture(dir) {
+function fixture(dir, writable) {
   const args = ['-m','printbench','--data',join(dir,'library')];
   const write = (name, content) => fs.writeFileSync(join(dir,name),content);
   function record(command, spec) {
@@ -42,13 +42,14 @@ function fixture(dir) {
   record(command,{...attempt,id:'first',result:'failed',feedback:'<b>Too tight</b>',attachments:['report.txt','fit.png']});
   record(command,{...attempt,id:'second',result:'passed',feedback:'Fits now'});
   const env = Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('PRINTBENCH_')));
+  if(writable) env.PRINTBENCH_MANAGEMENT_ANONYMOUS='1';
   return spawn('python3',['-u',...args,'serve','--port','0'],{env,stdio:['ignore','pipe','inherit']});
 }
 
-async function workspace(t) {
+async function workspace(t, writable=false) {
   const dir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'printbench-workspace-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  const server=fixture(dir);
+  const server=fixture(dir,writable);
   t.after(()=>server.kill());
   const [line]=await once(createInterface({input:server.stdout}),'line');
   const {url}=JSON.parse(line);
@@ -59,7 +60,9 @@ async function workspace(t) {
   const errors=[];
   page.on('pageerror',e=>errors.push(e.message));
   page.on('request',req=>{
-    if(req.method()!=='GET'||new URL(req.url()).origin!==new URL(url).origin)
+    const dest=new URL(req.url());
+    const publish=writable && req.method()==='PUT' && /^\/manage\/v1\/projects\/[a-z0-9-]+$/.test(dest.pathname);
+    if((req.method()!=='GET'&&!publish)||dest.origin!==new URL(url).origin)
       errors.push(req.method()+' '+req.url());
   });
   t.after(()=>assert.deepEqual(errors,[]));
@@ -76,7 +79,7 @@ test('browse, inspect parts, read print reports, compare and swap revisions', {t
   const tab=name=>page.locator('.project-tabs [data-tab='+name+']').click();
   await page.goto(url);
   await page.getByText('Test box',{exact:true}).click();
-  await visible('No STL supplied for this revision.');
+  await visible('No STL or 3MF supplied for this revision.');
   await tab('history');
   await visible('No print attempts recorded.');
   await tab('overview');
@@ -166,7 +169,7 @@ test('browse, inspect parts, read print reports, compare and swap revisions', {t
   await page.getByText('Swap').click();
   await page.waitForURL('**/?project=box&revision=r1&compare=r2');
   await page.getByLabel('From',{exact:true}).selectOption(longestRevision);
-  await visible('No STL supplied for this revision.');
+  await visible('No STL or 3MF supplied for this revision.');
   await page.locator('canvas:visible').waitFor();
   await page.getByText('Swap').click();
   await visible('Back to '+longestRevision);
@@ -537,4 +540,270 @@ test('empty library and inaccessible browser preferences', {timeout:30000}, asyn
   await visible('Preferences could not be saved on this device.');
   await page.getByRole('link',{name:'Inspect a project ZIP'}).click();
   await visible('Drop a PrintBench ZIP here');
+});
+
+test('upload files, preview, publish, and append a complete revision using the original state', {timeout:40000}, async t=>{
+  const {url,page,dir,click,visible,fits}=await workspace(t,true);
+  const writes=[];
+  page.on('request',r=>{if(r.method()==='PUT') writes.push(r.headers());});
+  await page.setViewportSize({width:360,height:740});
+  await page.goto(url);
+  const sort = page.getByRole('combobox',{name:'Sort projects'});
+  assert.ok((await sort.boundingBox()).width > 120, 'Sort label must have room next to New project');
+  await fits();
+  await page.getByRole('link',{name:'New project',exact:true}).click();
+  await page.setViewportSize({width:1280,height:850});
+  const dataTransfer=await page.evaluateHandle(stl=>{
+    const dt=new DataTransfer();
+    dt.items.add(new File([stl],'Shelf bracket.STL'));
+    dt.items.add(new File([Uint8Array.of(0,255,85)],'source.step'));
+    dt.items.add(new File(['data'],'remove.txt'));
+    return dt;
+  },tetrahedron(31));
+  await page.dispatchEvent('.archive-drop','drop',{dataTransfer});
+  await page.locator('canvas[role=img]').waitFor();
+  await click('Remove remove.txt');
+  const field=name=>page.getByLabel(name,{exact:true});
+  assert.equal(await field('Project ID').inputValue(),'shelf-bracket');
+  assert.equal(await field('X (mm)').inputValue(),'31');
+  await field('Project name').fill('Shelf bracket');
+  await field('Description').fill('A custom bracket · α');
+  await field('Tags').fill('shelf, furniture');
+  await field('Requirements').fill('Flat base\nNo supports');
+  await page.setViewportSize({width:360,height:740});
+  await fits();
+  assert.equal(writes.length,0);
+  await click('Publish project');
+  await page.waitForURL('**/?project=shelf-bracket&revision=r1');
+  const base=url+'/api/projects/shelf-bracket';
+  const get=async path=>(await page.request.get(base+path)).json();
+  const manifest=await get('');
+  assert.equal(writes[0]['if-none-match'],'*');
+  assert.equal(manifest.notes,'A custom bracket · α');
+  assert.deepEqual(manifest.tags,['shelf','furniture']);
+  assert.deepEqual(manifest.requirements,['Flat base','No supports']);
+  assert.deepEqual(manifest.artifacts.map(a=>a.name),['Shelf-bracket.STL','source.step']);
+  assert.deepEqual(await (await page.request.get(base+'/revisions/r1/files/source.step')).body(),Buffer.from([0,255,85]));
+  assert.deepEqual(manifest.dimensions_mm,[31,12,8]);
+  await page.getByRole('link',{name:'Add revision'}).click();
+  await page.locator('input[type=file]').setInputFiles(join(dir,'box.stl'));
+  await page.locator('canvas[role=img]').waitFor();
+  assert.equal(await field('Project ID').inputValue(),'shelf-bracket');
+  assert.equal(await field('Revision ID').inputValue(),'r2');
+  assert.equal(await field('X (mm)').inputValue(),'25');
+  await field('Description').fill('Second revision');
+  await fits();
+  await click('Publish revision');
+  await page.waitForURL('**/?project=shelf-bracket&revision=r2');
+  assert.match(writes[1]['if-match'],/^"[a-f0-9]{32}"$/);
+  assert.equal(writes.length,2);
+  assert.deepEqual(await get('/history'),{current:'r2',revisions:['r1','r2']});
+  assert.deepEqual((await get('')).artifacts.map(a=>a.name),['box.stl']);
+  assert.deepEqual(await get('/revisions/r1'),manifest);
+});
+
+test('local file drafts support manual dimensions and never write to a read-only library',async t=>{
+  const {url,page,dir,click,visible}=await workspace(t);
+  await page.goto(url+'/?view=import');
+  await page.getByRole('button',{name:'Choose files'}).waitFor();
+  await page.locator('input[type=file]').setInputFiles(join(dir,'report.txt'));
+  await page.getByText(/Browser publishing is disabled/).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Publish project'}).count(),0);
+  await page.getByLabel('Description',{exact:true}).fill('Draft');
+  for(const axis of 'XYZ') await page.getByLabel(axis+' (mm)').fill('12.5');
+  await click('Prepare spec');
+  await visible('Publication spec');
+  await page.getByText('Publication spec',{exact:true}).click();
+  const spec=JSON.parse(await page.locator('.publish-instructions details pre').innerText());
+  assert.deepEqual(spec.dimensions_mm,[12.5,12.5,12.5]);
+  assert.deepEqual(spec.artifacts,['report.txt']);
+});
+
+test('a stale revision upload cannot overwrite a concurrent update',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  await page.goto(url+'/?view=import&append=box');
+  await page.locator('input[type=file]').setInputFiles(join(dir,'box.stl'));
+  await page.locator('canvas[role=img]').waitFor();
+  await page.getByLabel('Description',{exact:true}).fill('Local edit');
+  const file=join(dir,'other.json');
+  fs.writeFileSync(file, JSON.stringify({id:'box',name:'Concurrent',revision:'remote',notes:'Other editor',
+    requirements:['Fits'],dimensions_mm:[1,2,3],artifacts:['report.txt']}));
+  execFileSync('python3',['-m','printbench','--data',join(dir,'library'),'publish','--spec',file,'--source',dir]);
+  const result=page.waitForResponse(r=>r.request().method()==='PUT');
+  await click('Publish revision');
+  assert.equal((await result).status(),412);
+  await page.getByRole('alert').filter({hasText:/changed/i}).waitFor();
+  assert.equal((await (await page.request.get(url+'/api/projects/box')).json()).revision,'remote');
+});
+
+test('verified revision ZIP can restore a new project without overwriting its source',async t=>{
+  const {url,page,click,dir}=await workspace(t,true);
+  await page.goto(url+'/?view=import&zip=1');
+  const zip=await page.request.get(url+'/api/projects/box/revisions/r2/archive.zip');
+  const path=join(dir,'box.zip');
+  fs.writeFileSync(path,await zip.body());
+  await page.locator('input[type=file]').setInputFiles(path);
+  await page.getByText(/Artifact hashes verified/).waitFor();
+  fs.unlinkSync(path);
+  await click('Restore project');
+  await page.getByRole('alert').filter({hasText:/already exists/i}).waitFor();
+  await page.getByLabel('Project ID',{exact:true}).fill('restored-box');
+  await click('Restore project');
+  await page.waitForURL('**/?project=restored-box&revision=r2');
+  const read=async path=>(await page.request.get(url+'/api/projects/'+path)).json();
+  const original=await read('box/revisions/r2');
+  assert.deepEqual((await read('restored-box')).artifacts.map(a=>a.sha256),original.artifacts.map(a=>a.sha256));
+  assert.equal((await read('box')).revision,longestRevision);
+});
+
+test('3MF dimensions and preview survive publishing and reopening the library',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  const path=join(dir,'fixture.3MF');
+  execFileSync('python3',['-c',`
+from zipfile import ZipFile, ZIP_DEFLATED
+import sys
+with ZipFile(sys.argv[1], 'w', ZIP_DEFLATED) as z:
+    z.writestr('_rels/.rels', """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Target="/3D/3dmodel.model" Id="r1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+    </Relationships>""")
+    z.writestr('3D/3dmodel.model', """<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+      <resources><object id="1" type="model"><mesh><vertices>
+        <vertex x="0" y="0" z="0"/><vertex x="9" y="0" z="0"/><vertex x="0" y="6" z="0"/><vertex x="0" y="0" z="3"/>
+      </vertices><triangles>
+        <triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/>
+        <triangle v1="0" v2="3" v3="2"/><triangle v1="1" v2="2" v3="3"/>
+      </triangles></mesh></object></resources><build><item objectid="1"/></build>
+    </model>""")
+`,path]);
+  await page.goto(url+'/?view=import');
+  await page.locator('input[type=file]').setInputFiles(path);
+  await page.locator('canvas[role=img]').waitFor();
+  assert.equal(await page.getByLabel('X (mm)').inputValue(),'9');
+  await page.getByLabel('Description',{exact:true}).fill('Small fixture');
+  await click('Publish project');
+  await page.waitForURL('**/?project=fixture&revision=r1');
+  await page.locator('canvas[role=img]').waitFor();
+  await page.getByText('Geometry analysis').click();
+  await page.getByText('Matches the declared dimensions.').waitFor();
+  await page.goto(url);
+  await page.getByRole('img',{name:'Isometric preview of fixture.3MF'}).waitFor();
+  const zip=await page.request.get(url+'/api/projects/fixture/revisions/r1/archive.zip');
+  await page.goto(url+'/?view=import&zip=1');
+  await page.locator('input[type=file]').setInputFiles({name:'fixture.zip',mimeType:'application/zip',buffer:await zip.body()});
+  await page.getByRole('img',{name:/fixture.3MF/}).waitFor();
+});
+
+test('duplicate picks, changing the previewed part and clearing the draft',async t=>{
+  const {url,page,dir,click,button}=await workspace(t,true);
+  await page.goto(url+'/?view=import');
+  const picker=page.locator('input[type=file]');
+  await picker.setInputFiles([join(dir,'box.stl'),join(dir,'lid.STL')]);
+  await page.locator('canvas[role=img]').waitFor();
+  await picker.setInputFiles(join(dir,'box.stl'));
+  await page.getByRole('alert').filter({hasText:/Duplicate/}).waitFor();
+  await click('lid.STL');
+  await page.getByRole('img',{name:/lid.STL/}).waitFor();
+  await click('Use these dimensions');
+  const x=page.getByLabel('X (mm)');
+  assert.equal(await x.inputValue(),'11');
+  await click('Remove lid.STL');
+  await page.getByRole('img',{name:/box.stl/}).waitFor();
+  assert.equal(await x.inputValue(),'25');
+  await click('Remove box.stl');
+  assert.equal(await x.inputValue(),'');
+  assert.ok(await button('Publish project').isDisabled());
+});
+
+test('removing the original size source updates the dimensions even after switching previews',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  await page.goto(url+'/?view=import');
+  const picker=page.locator('input[type=file]');
+  await picker.setInputFiles([join(dir,'box.stl'),join(dir,'lid.STL')]);
+  await page.locator('canvas[role=img]').waitFor();
+  await click('lid.STL');
+  await page.getByRole('img',{name:/lid.STL/}).waitFor();
+  const x=page.getByLabel('X (mm)');
+  assert.equal(await x.inputValue(),'25');
+  await click('Remove box.stl');
+  assert.equal(await x.inputValue(),'11');
+  await x.fill('55');
+  await click('Remove lid.STL');
+  assert.equal(await x.inputValue(),'55');
+});
+
+test('a redirected upload does not forward files or claim success',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  await page.goto(url+'/?view=import');
+  await page.locator('input[type=file]').setInputFiles(join(dir,'lid.STL'));
+  await page.locator('canvas[role=img]').waitFor();
+  await page.getByLabel('Description',{exact:true}).fill('My lid');
+  await page.route('**/manage/v1/projects/lid',route=>route.fulfill({status:307,headers:{location:'/unexpected'}}));
+  await click('Publish project');
+  await page.getByRole('alert').filter({hasText:/confirm publication/}).waitFor();
+  assert.equal((await page.request.get(url+'/api/projects/lid')).status(),404);
+  assert.equal(await page.getByLabel('Description',{exact:true}).inputValue(),'My lid');
+});
+
+test('publish a STEP-only project into an empty library after correcting metadata',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  fs.rmSync(join(dir,'library'),{recursive:true});
+  await page.goto(url);
+  await page.getByRole('link',{name:'New project',exact:true}).click();
+  const source={name:'stand.step',mimeType:'application/octet-stream',buffer:Buffer.from('STEP fixture')};
+  await page.locator('input[type=file]').setInputFiles(source);
+  await page.getByLabel('Description',{exact:true}).fill('Stand prototype');
+  for (const axis of 'XYZ') await page.getByLabel(axis+' (mm)').fill('32');
+  await page.getByLabel('Tags',{exact:true}).fill('desk, desk');
+  await click('Publish project');
+  await page.getByRole('alert').filter({hasText:/tags/}).waitFor();
+  assert.equal(fs.existsSync(join(dir,'library')),false);
+  await page.getByLabel('Tags',{exact:true}).fill('desk');
+  await click('Publish project');
+  await page.waitForURL('**/?project=stand&revision=r1');
+  const manifest=await (await page.request.get(url+'/api/projects/stand')).json();
+  assert.deepEqual(manifest.tags,['desk']);
+  assert.deepEqual(manifest.status,{mesh:'unknown',slicer:'unknown',physical:'unknown'});
+  assert.deepEqual(manifest.dimensions_mm,[32,32,32]);
+  assert.equal(manifest.artifacts[0].name,'stand.step');
+});
+
+test('returning to a loading part cannot replace a newer size choice',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  await page.goto(url+'/?view=import');
+  await page.evaluate(()=>{
+    const read=File.prototype.arrayBuffer;
+    let first=true;
+    File.prototype.arrayBuffer=async function(){
+      if(first && this.name==='box.stl'){
+        first=false;
+        await new Promise(resolve=>window.finishFirstRead=resolve);
+      }
+      return read.call(this);
+    };
+  });
+  await page.locator('input[type=file]').setInputFiles([join(dir,'box.stl'),join(dir,'lid.STL')]);
+  await page.waitForFunction(()=>window.finishFirstRead);
+  await click('lid.STL');
+  await click('Use these dimensions');
+  await click('box.stl');
+  const preview=await page.getByRole('img',{name:/box.stl/}).elementHandle();
+  await page.evaluate(()=>window.finishFirstRead());
+  await page.waitForLoadState('networkidle');
+  assert.equal(await page.getByLabel('X (mm)').inputValue(),'11');
+  assert.ok(await preview.evaluate(node=>node.isConnected));
+});
+
+test('a committed publication stays locked until the new page opens',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  await page.goto(url+'/?view=import');
+  await page.locator('input[type=file]').setInputFiles(join(dir,'lid.STL'));
+  await page.locator('canvas[role=img]').waitFor();
+  await page.getByLabel('Description',{exact:true}).fill('Lid');
+  await page.evaluate(()=>{
+    const submit=document.querySelector('.upload-form .primary');
+    window.addEventListener('pagehide',()=>sessionStorage.setItem('locked',String(submit.disabled)));
+  });
+  await click('Publish project');
+  await page.waitForURL('**/?project=lid&revision=r1');
+  assert.equal(await page.evaluate(()=>sessionStorage.getItem('locked')),'true');
 });

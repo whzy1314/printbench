@@ -1,6 +1,6 @@
 # PrintBench
 
-PrintBench is a local library for 3D projects: immutable revisions, recorded check evidence, linked multi-part STL previews, revision comparison, physical print history, and hash-verified downloads. It does not generate models, run slicers, or control printers. This checkout includes source, tests, a synthetic example and the optional [PrintBench Agent Skill](#printbench-agent-skill). You supply the project library.
+PrintBench is a local library for 3D projects: immutable revisions, recorded check evidence, linked multi-part STL and 3MF previews, revision comparison, physical print history, and hash-verified downloads. It does not generate models, run slicers, or control printers. This checkout includes source, tests, a synthetic example and the optional [PrintBench Agent Skill](#printbench-agent-skill). You supply the project library.
 
 ## Run locally
 
@@ -14,6 +14,16 @@ python3 -m printbench --data "$library" serve --port 8765
 `--data` is a global option and goes before the command. It names the library directory, not this checkout or an artifact source. If omitted, it defaults to the path shown above. Prefer an explicit path, especially when writing. Use an owned directory with no symlink components. Listing a missing library returns an empty list; a successful first publish creates it. Serving an empty or missing library does not seed it.
 
 Open the printed URL on the machine running PrintBench. HTTP binds to `127.0.0.1` and management is disabled by default. Browser reads are **not authenticated**: other local processes can read the artifacts and manifests, including recorded source paths. If the port is busy, choose another port or use `--port 0` and read the assigned URL; do not stop an unrelated listener. Press Ctrl+C to stop the server you started.
+
+### Enable local browser uploads
+
+For a trusted machine, start PrintBench with the existing anonymous management option on loopback. This allows **any local client** to manage the library, including archiving and restoring projects. Keep the default read-only mode on shared machines.
+
+```sh
+PRINTBENCH_MANAGEMENT_ANONYMOUS=1 python3 -m printbench --data "$library" serve --port 8765
+```
+
+Open the printed loopback URL and choose **New project**. [Upload files or add a revision](#upload-files-or-add-a-revision) without a ZIP. To return to read-only mode, stop this server and start it without the management option.
 
 ## Container
 
@@ -110,7 +120,7 @@ python3 -m printbench --data "$demo/library" serve --port 0
 
 The example has no model or test pass claims. After stopping that server, you can remove the disposable directory you just created. To import your own project, adapt the JSON spec: `id`, `revision`, `name`, `requirements`, `dimensions_mm` (positive finite X/Y/Z), `notes`, and `artifacts` are required. `thumbnail` may name a supplied PNG/JPEG. `status` records `mesh`, `slicer`, and `physical` independently; each defaults to `unknown`. `passed` and `failed` require a matching `status_evidence` entry naming a supplied artifact. This is recorded evidence, not validation by PrintBench.
 
-Artifacts must be regular files with safe basenames (letters, digits, dots, underscores, or hyphens; start with a letter or digit). `manifest.json` is reserved. Limits: 64 MiB/file, 256 MiB/publish, and 1 MiB per input spec, serialized manifest, or project index. Input files are copied, never executed or moved. The browser preview reads binary or ASCII STL only (20 MiB / 50,000 triangles); it interprets coordinates as millimetres, not measured dimensions. Other supplied artifact types can be downloaded.
+Artifacts must be regular files with safe basenames (letters, digits, dots, underscores, or hyphens; start with a letter or digit). `manifest.json` is reserved. Limits: 64 MiB/file, 256 MiB/publish, and 1 MiB per input spec, serialized manifest, or project index. Input files are copied, never executed or moved. Browser previews support binary and ASCII STL and compatible 3MF models up to 20 MiB and 50,000 triangles. The viewer assumes STL coordinates are in millimetres and converts 3MF units to millimetres. Other artifact types remain available for download.
 
 CLI successes are JSON on stdout; validation/filesystem failures are JSON on stderr with a nonzero exit. New content needs a new revision ID. If a write fails or is interrupted, check the exact revision with `get` before retrying; the commit may already be visible. Do not edit manifests or turn an existing revision into a different one.
 
@@ -132,27 +142,41 @@ Include an optional `"tags": ["functional", "electronics"]` in a publish spec. A
 
 **Needs testing** includes projects with any incomplete or failed check. For this summary, the latest recorded print on the current revision takes precedence over its published physical check. An unreadable latest report counts as incomplete. Filters labeled **Published** always use the original revision evidence.
 
-A supplied PNG or JPEG takes priority. Otherwise, as a card comes into view the browser verifies and draws an isometric thumbnail of the first STL within the preview size limit. A failed preview leaves the project accessible. `GET /api/catalog?q=hinge` returns compact summaries and warnings. A damaged manifest can be skipped without losing the other cards. The original `list` command and `/api/projects` still return full current manifests and fail on unreadable entries.
+A supplied PNG or JPEG takes priority. Otherwise, as a card comes into view the browser verifies and draws an isometric thumbnail of the first STL within the preview size limit, falling back to a 3MF when no STL qualifies. A failed preview leaves the project accessible. `GET /api/catalog?q=hinge` returns compact summaries and warnings. A damaged manifest can be skipped without losing the other cards. The original `list` command and `/api/projects` still return full current manifests and fail on unreadable entries.
 
 ## Inspect parts and compare revisions
 
 Open a project to see **Overview**. **Files** has individual downloads, hashes and source paths. **Revisions** shows the timeline and comparison links. **Validation** opens geometry analysis alongside published check evidence. Each tab has a shareable URL.
 
-Choose an STL with the part selector or open **Parts**. Use the preset views, drag or press the arrow keys to orbit, and press Home to reset. The grid shows millimetres at the current zoom. Wireframe also shows rear edges. Fullscreen appears in supported browsers. Preview verification requires HTTPS or a secure local context such as localhost. Files, notes and reports remain accessible while the preview loads.
+Choose an STL or 3MF with the part selector or open **Parts**. Use the preset views, drag or press the arrow keys to orbit, and press Home to reset. The grid shows millimetres at the current zoom. Wireframe also shows rear edges. Fullscreen appears in supported browsers. Preview verification requires HTTPS or a secure local context such as localhost. Files, notes and reports remain accessible while the preview loads.
 
-Choose **Assembly (all parts)** to preview STLs together at their original coordinates. Files must share an origin. The 20 MiB and 50,000 triangle limits apply to the entire assembly. An unreadable part stops the assembly preview.
+Choose **Assembly (all parts)** to preview models together at their original coordinates. Files must share an origin. The 20 MiB and 50,000 triangle limits apply to the entire assembly. An unreadable part stops the assembly preview.
 
 The viewer reports surface area and measured bounds in assumed millimetres. It checks the declared dimensions within 0.1 mm on each axis, including reordered axes. A single part in a multi-part revision may differ from the whole project. Use **Check mesh** for edge, vertex and winding checks. The volume estimate requires one connected, closed, consistently wound shell and assumes no self-intersections. Exact vertex coordinates are used. **Printer fit** checks six axis permutations against the usable build volume you enter. It cannot account for diagonal placement, clearance, supports or slicing. These calculations never change published evidence.
 
 **Download revision ZIP** exports the exact manifest and every listed revision artifact, including recorded source paths, at `/api/projects/ID/revisions/REV/archive.zip`. Print reports and their attachments remain separate. The server checks all sizes and hashes before sending the ZIP. Allow approximately 258 MiB of temporary disk per simultaneous export. Each server accepts two at a time and closes stalled transfers after a 10-second socket write timeout. The Helm chart mounts a 600 MiB temporary volume at `/tmp`.
 
-With two or more published revisions, choose **Compare revisions**. Use **From** and **To** to select the pair, or swap the order. **Split** shows both views. Once both models load, **Wipe** lets you drag a divider, and **Overlay** superimposes them in two colors. The STL deltas show changes in measured bounds along each axis. The two panes start on the first shared STL filename when possible. Select parts independently and rotate or zoom either view to inspect both at the same scale. Parts are centered individually, so their relative assembly positions are not shown.
+With two or more published revisions, choose **Compare revisions**. Use **From** and **To** to select the pair, or swap the order. **Split** shows both views. Once both models load, **Wipe** lets you drag a divider, and **Overlay** superimposes them in two colors. The model deltas show changes in measured bounds along each axis. The two panes start on the first shared model filename when possible. Select parts independently and rotate or zoom either view to inspect both at the same scale. Parts are centered individually, so their relative assembly positions are not shown.
 
 The comparison highlights changes to declared dimensions, requirements, notes, check results and evidence. Files match by exact name and are compared by recorded SHA-256. Renames appear as a removal and an addition. The comparison does not infer geometric equivalence. Each revision's physical reports appear below the file comparison.
 
-## Inspect an exported project
+## Upload files or add a revision
 
-Open **Import project** and drop a PrintBench revision ZIP or select **Choose ZIP**. The browser checks the flat, uncompressed export format, ZIP checksums and artifact SHA-256 values against the included manifest. It can preview a supported STL and prepare a publication spec. These checks establish consistency with the manifest. Verify the source separately before extracting files. Files stay on the device. Review the spec and use the displayed CLI command with your own paths and write access to publish.
+Choose **New project** in the library or **Import project** in the sidebar. Drop individual files together or select **Choose files** several times. Review the list and remove unwanted files. Spaces in filenames become hyphens. Each upload can contain up to 100 files and 64 MiB combined.
+
+1. Review the suggested name and ID. Enter a description, revision ID and optional comma-separated tags. List any requirements on separate lines.
+2. Check the overall dimensions. The first previewable model supplies a starting size for one part. Select another model and choose **Use these dimensions**, or enter the full project size yourself. STEP, source files and supporting documents upload alongside models. For files without a supported preview, enter dimensions manually.
+3. Choose **Publish project** to send the files and open the saved revision. A new project requires an unused ID. For an existing project, open it and choose **Add revision**. Include the complete file set for that revision. The form carries forward the current name, tags and requirements. Earlier revisions stay available and new validation checks start as unknown.
+
+If the project changes while the form is open, review the latest revision before starting again. If the connection fails during publication, check the project history before retrying.
+
+Browser publishing uses the existing same-origin management API. It requires HTTPS or a secure loopback context, [anonymous management](#anonymous-management-for-trusted-private-networks-only) on a trusted network, and a route that allows management requests. The browser never requests a management token. In default, bearer and proof modes choose **Prepare project** and **Prepare spec** to preview files locally and generate a spec for the CLI or agent.
+
+The 3MF viewer handles core meshes, components and build transforms in stored or deflated packages. Required extensions, external geometry, unusually complex documents and model XML larger than 20 MiB may prevent preview. Preview failure does not prevent storing the original file.
+
+## Inspect or restore an exported project
+
+Choose **Import ZIP** to open a PrintBench revision export. The browser checks the flat, uncompressed format, ZIP checksums and artifact SHA-256 values against the included manifest. Verify the source separately. With browser publishing enabled, **Restore project** creates a new project from that one revision, preserving its files, metadata and published checks. Choose an unused project ID. Other revisions and print reports are separate. For larger exports or read-only access, use the displayed spec and local CLI instructions.
 
 ## Record physical print attempts
 

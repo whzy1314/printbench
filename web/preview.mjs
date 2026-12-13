@@ -1,9 +1,9 @@
 import {assemble, ASSEMBLY_TRIANGLES, BOUNDS_TOLERANCE, checkMesh, compareBounds, printerFit, surfaceArea} from './geometry.mjs';
-import {COLORS, MATERIALS, MAX_PREVIEW_BYTES, parseSTL, STLViewer, VIEWS, VIEWER_KEY} from './viewer.mjs';
+import {COLORS, MATERIALS, MAX_PREVIEW_BYTES, parseModel, STLViewer, VIEWS, VIEWER_KEY} from './viewer.mjs';
 import {el as element, icon, link} from './api.mjs';
 
 export function partLists(projects) {
-  const lists = projects.map(p => p.artifacts.filter(a => /\.stl$/i.test(a.name)));
+  const lists = projects.map(p => p.artifacts.filter(a => /\.(stl|3mf)$/i.test(a.name)));
   const match = key => lists[0].find(a => lists.every(parts => parts.some(b => key(b) === key(a))));
   const exact = match(a => a.name);
   const key = exact ? a => a.name : a => a.name.toLowerCase();
@@ -12,18 +12,19 @@ export function partLists(projects) {
 }
 
 export async function loadMesh(project, part, signal) {
+  const format = /\.3mf$/i.test(part.name) ? '3MF' : 'STL';
   if (part.bytes > MAX_PREVIEW_BYTES) throw Error('Preview limit: 20 MiB');
-  if (!globalThis.crypto?.subtle) throw Error('Open over HTTPS or localhost to verify STL files');
+  if (!globalThis.crypto?.subtle) throw Error('Open over HTTPS or localhost to verify models');
   const path = [project.id, 'revisions', project.revision, 'files', part.name].map(encodeURIComponent).join('/');
   const response = await fetch('/api/projects/' + path, {signal});
-  if (!response.ok) throw Error('STL integrity or download failure');
+  if (!response.ok) throw Error(format + ' integrity or download failure');
   const buffer = await response.arrayBuffer();
-  if (buffer.byteLength !== part.bytes) throw Error('STL size mismatch');
+  if (buffer.byteLength !== part.bytes) throw Error(format + ' size mismatch');
   const digest = await crypto.subtle.digest('SHA-256', buffer);
   signal.throwIfAborted();
   const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
-  if (hash !== part.sha256) throw Error('STL hash mismatch');
-  return parseSTL(buffer);
+  if (hash !== part.sha256) throw Error(format + ' hash mismatch');
+  return parseModel(part.name, buffer);
 }
 
 export async function loadAssembly(project, parts, signal) {
@@ -78,7 +79,7 @@ function describeMesh(panel, mesh, assembly, signal) {
   if (panel.comparing) geometry.append(element('strong',project.revision));
   row.append(element('span','Surface area · '+areaText),check);
   geometry.append(row,bounds,element('p','Declared · '+sizeText(project.dimensions_mm)+' mm'+tolerance,'muted'),result);
-  if (assembly) geometry.append(element('p','All STL files in their original coordinates. Check that they share an origin.','muted'));
+  if (assembly) geometry.append(element('p','All models in their original coordinates. Check that they share an origin.','muted'));
 }
 
 function printerControls(container, panels, signal) {
@@ -125,7 +126,7 @@ function printerControls(container, panels, signal) {
       if (!dimensions) continue;
       const order=printerFit(dimensions,build);
       const text=!order ? 'No axis-aligned fit' : order.every((axis,i)=>axis===i) ? 'Fits as supplied' :
-        'Fits after rotation · Align STL '+order.map(axis=>'XYZ'[axis]).join('/')+' with printer X/Y/Z';
+        'Fits after rotation · Align model '+order.map(axis=>'XYZ'[axis]).join('/')+' with printer X/Y/Z';
       const result=element('p',project.revision+' · '+select.value+' · '+text,'printer-fit-result');
       if (!order) result.classList.add('mesh-warning');
       results.append(result);
@@ -376,7 +377,7 @@ function comparisonControls(stage, panels, viewer, header) {
       dot.style.backgroundColor = 'rgb('+COLORS[index ? other : color]+')';
     }
     if (!ready) return;
-    delta.append(element('span','STL change · mm'));
+    delta.append(element('span','Model change · mm'));
     b.dimensions.forEach((size,i) => {
       const change = size - a.dimensions[i];
       const tag = element('strong','XYZ'[i]+' '+(change>0 ? '+' : '')+metric(change));
@@ -415,7 +416,7 @@ export function renderPreview(container, projects) {
     canvas.setAttribute('role','img');
     pane.append(canvas,icon('box',42));
     stage.append(pane);
-    const status = element('p','No STL supplied for this revision.');
+    const status = element('p','No STL or 3MF supplied for this revision.');
     status.setAttribute('role','status');
     const caption = element('div',undefined,'mesh-pane');
     if (comparing) {

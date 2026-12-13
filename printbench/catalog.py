@@ -35,11 +35,18 @@ def summarize(pfd, project, index, terms):
                 latest = {'id':attempt, 'result':report['result']}
         except (OSError, ValueError, RecursionError, OverflowError):
             latest = {'id':attempt, 'unavailable':True}
-    parts = [a for a in p['artifacts'] if a['name'].lower().endswith('.stl')]
-    stl = next(({k:a[k] for k in ('name','bytes','sha256')} for a in parts if a['bytes'] <= 20*1024*1024), None)
+    parts = [a for a in p['artifacts'] if a['name'].lower().endswith(('.stl', '.3mf'))]
+
+    def preview(suffix):
+        return next(({k:a[k] for k in ('name','bytes','sha256')} for a in parts
+                     if a['bytes'] <= 20*1024*1024 and a['name'].lower().endswith(suffix)), None)
+
+    stl = preview('.stl')
     result = {key:p[key] for key in ('id','revision','name','dimensions_mm','status')}
     result.update(tags=tags, updated_at=updated, latest_attempt=latest,
                   thumbnail=p.get('thumbnail'), stl=stl, part_count=len(parts))
+    if stl is None and (model := preview('.3mf')):
+        result['three_mf'] = model
     json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
     return result
 
