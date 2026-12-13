@@ -1,6 +1,6 @@
 import {el, link, api, icon, projectURL} from './api.mjs';
 import {page, saved, button, importArchive, publishInstructions} from './tools.mjs';
-import {assemble, ASSEMBLY_TRIANGLES} from './geometry.mjs';
+import {assemble, ASSEMBLY_TRIANGLES, MAX_UPLOAD_BYTES} from './geometry.mjs';
 import {MAX_PREVIEW_BYTES, parseModel, STLViewer} from './viewer.mjs';
 
 const MiB = 1024 ** 2;
@@ -11,7 +11,7 @@ const total = files => files.reduce((sum, f) => sum + f.size, 0);
 
 export function fileBatch(files) {
   if (!files.length || files.length > 100) throw Error('Choose 1–100 files.');
-  if (total(files) > 64 * MiB) throw Error('Choose up to 64 MiB of files in total.');
+  if (total(files) > MAX_UPLOAD_BYTES) throw Error('Choose up to 64 MiB of files in total.');
   const names = new Set();
   return files.map(file => {
     const name = file.name.replace(/ +/g, '-');
@@ -42,7 +42,7 @@ export function suggestedRevision(revisions) {
 export function uploadBody(spec, files) {
   if (files.length !== spec.artifacts.length || files.some((f,i) => f.name !== spec.artifacts[i]))
     throw Error('The selected files do not match the revision.');
-  if (total(files) > 64 * MiB) throw Error('Browser uploads are limited to 64 MiB.');
+  if (total(files) > MAX_UPLOAD_BYTES) throw Error('Browser uploads are limited to 64 MiB.');
   const meta = new TextEncoder().encode(JSON.stringify({spec, sizes:files.map(f => f.size)}));
   if (meta.length > MiB) throw Error('Project metadata must fit within 1 MiB.');
   const prefix = new DataView(new ArrayBuffer(4));
@@ -171,7 +171,7 @@ function filePanel(panel, source, axes, hint, result) {
   panel.append(title, list, summary, preview);
 
   const records = new Map();
-  let parts = [], selected, pinned, viewer, generation = 0, active = 0;
+  let parts = [], selected, pinned, viewer, previewRequest, active = 0;
   let dimensions, failure;
   const find = key => parts.find(part => part.file.name === key);
   const automatic = () => parts.length > 1 ? 'assembly' : parts[0]?.file.name || 'manual';
@@ -187,8 +187,12 @@ function filePanel(panel, source, axes, hint, result) {
     else if (key === 'assembly' && failure) hint.textContent = failure + ' Choose a model or enter the size manually.';
     else if (find(key)?.error || (dims && !usable(dims))) hint.textContent = 'No usable size. Choose another source or enter dimensions manually.';
     else if (!dims) hint.textContent = 'Measuring models…';
+    else if (parts.some(p => p.buildItems > 1 && (key === 'assembly' || p.file.name === key)))
+      hint.textContent = 'Includes spacing between parts and print plates. Enter the finished size manually if it differs.';
     else if (key === 'assembly') hint.textContent = 'Uses all STL and 3MF files in their original positions. Check that the models share an origin.';
+    else if (/\.3mf$/i.test(key)) hint.textContent = 'Measured from the 3MF build in millimetres.';
     else hint.textContent = 'Measured from one model. STL coordinates are assumed to be millimetres.';
+    axes[0].setCustomValidity(key !== 'manual' && !usable(dims) ? hint.textContent : '');
   }
 
   function choose(key) {
@@ -220,7 +224,9 @@ function filePanel(panel, source, axes, hint, result) {
 
   async function show(key) {
     selected = key;
-    const request = ++generation;
+    previewRequest?.abort();
+    previewRequest = new AbortController();
+    const {signal} = previewRequest;
     viewer?.destroy();
     viewer = null;
     preview.replaceChildren();
@@ -238,12 +244,14 @@ function filePanel(panel, source, axes, hint, result) {
       if (all && failure) throw Error(failure);
       if (targets.some(part => part.error)) throw Error(targets.find(part => part.error).error);
       if (targets.some(part => !part.dimensions)) return;
-      if (all && total(parts.map(p => p.file)) > MAX_PREVIEW_BYTES) throw Error('Assembly limit: 20 MiB.');
+      const unavailable = targets.find(part => part.previewError);
+      if (unavailable) throw Error(unavailable.previewError + ' Dimensions measured from the original model.');
+      if (all && total(parts.map(p => p.file)) > MAX_PREVIEW_BYTES) throw Error('Assembly limit: 50 MiB.');
       if (all && parts.reduce((n,p) => n + p.count, 0) > ASSEMBLY_TRIANGLES) throw Error('Assembly limit: 50,000 triangles.');
       const meshes = [];
       for (const part of targets) {
-        meshes.push(part.mesh || await parseModel(part.file.name, part.file));
-        if (request !== generation) return;
+        meshes.push(part.mesh || await parseModel(part.file.name, part.file, {signal}));
+        if (signal.aborted) return;
       }
       const mesh = all ? assemble(meshes) : meshes[0];
       const canvas = el('canvas');
@@ -251,11 +259,12 @@ function filePanel(panel, source, axes, hint, result) {
       canvas.setAttribute('role','img');
       canvas.setAttribute('aria-label', name + '. Drag or use arrow keys to rotate. Home resets.');
       preview.replaceChildren(canvas, el('p', name + ' · ' + sizeText(mesh.dimensions), 'muted'));
+      if (mesh.sourceTriangles) preview.append(el('p', 'Simplified preview. Dimensions use the full model.', 'muted'));
       if (usable(mesh.dimensions)) preview.append(button('Use these dimensions', null, () => choose(key)));
       viewer = new STLViewer([canvas], saved('viewer.v1'));
       viewer.setMesh(canvas, mesh);
     } catch (e) {
-      if (request !== generation) return;
+      if (signal.aborted) return;
       preview.replaceChildren(el('p', 'Cannot preview ' + name + '. ' + e.message, 'muted'));
     }
   }
@@ -266,10 +275,13 @@ function filePanel(panel, source, axes, hint, result) {
     part.started = true;
     active++;
     try {
-      const mesh = await parseModel(part.file.name, part.file);
+      part.controller = new AbortController();
+      const mesh = await parseModel(part.file.name, part.file, {upload:true, signal:part.controller.signal});
       if (!records.has(part.file)) return;
       part.dimensions = mesh.dimensions;
       part.center = mesh.center;
+      part.previewError = mesh.previewError;
+      part.buildItems = mesh.buildItems;
       part.count = mesh.triangles.length;
       const cached = parts.reduce((n,p) => n + (p.mesh?.triangles.length || 0), 0);
       if (cached + part.count <= ASSEMBLY_TRIANGLES) part.mesh = mesh;
@@ -296,7 +308,10 @@ function filePanel(panel, source, axes, hint, result) {
 
   return (files, remove) => {
     const previous = parts;
-    for (const file of records.keys()) if (!files.includes(file)) records.delete(file);
+    for (const [file,part] of records) if (!files.includes(file)) {
+      part.controller?.abort();
+      records.delete(file);
+    }
     list.replaceChildren();
     parts = [];
     panel.hidden = !files.length;

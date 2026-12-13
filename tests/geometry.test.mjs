@@ -89,7 +89,7 @@ test('assembly downloads verify every part, respect total byte limit and abort o
   const req=new AbortController();
   const mock=t.mock.method(globalThis,'fetch',async url=>new Response(url.endsWith('a.stl')?a.body:b.body));
   const load=(...parts)=>loadAssembly(project,parts,req.signal);
-  await assert.rejects(load(a.entry,{...b.entry,bytes:MAX_PREVIEW_BYTES}),/20 MiB/);
+  await assert.rejects(load(a.entry,{...b.entry,bytes:MAX_PREVIEW_BYTES}),/50 MiB/);
   assert.equal(mock.mock.callCount(),0);
   assert.deepEqual((await load(a.entry,b.entry)).dimensions,[13,4,12]);
   await assert.rejects(load({...a.entry,sha256:'0'.repeat(64)},b.entry),/a.stl: STL hash mismatch/);
@@ -97,4 +97,16 @@ test('assembly downloads verify every part, respect total byte limit and abort o
   req.abort();
   await assert.rejects(load(a.entry,b.entry),{name:'AbortError'});
   assert.equal(mock.mock.callCount(),3);
+});
+
+test('simplified drawings keep exact assembly extents and cannot supply geometry checks',()=>{
+  const simplified={...mesh(...tetra()), sourceTriangles:60000, center:[-1,2,6], dimensions:[8,4,12]};
+  const combined=assemble([simplified,mesh(...tetra(10))]);
+  assert.deepEqual(combined.dimensions,[18,4,12]);
+  assert.equal(combined.sourceTriangles,60004);
+  for (const model of [simplified,combined]) {
+    assert.equal(surfaceArea(model),null);
+    assert.equal(checkMesh(model).volume,null);
+    assert.match(checkMesh(model).message,/full-detail/);
+  }
 });

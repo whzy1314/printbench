@@ -39,7 +39,7 @@ def summarize(pfd, project, index, terms):
 
     def preview(suffix):
         return next(({k:a[k] for k in ('name','bytes','sha256')} for a in parts
-                     if a['bytes'] <= 20*1024*1024 and a['name'].lower().endswith(suffix)), None)
+                     if a['bytes'] <= 50*1024*1024 and a['name'].lower().endswith(suffix)), None)
 
     stl = preview('.stl')
     result = {key:p[key] for key in ('id','revision','name','dimensions_mm','status')}

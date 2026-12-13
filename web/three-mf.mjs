@@ -1,22 +1,23 @@
 // Local, dependency-free 3MF preview parser returning the mesh shape used by web/viewer.mjs.
 // Supports simple Core 3MF ZIPs (stored or raw-deflate via DecompressionStream),
 // units, build transforms and Production components stored inside the package.
+import {MAX_PREVIEW_BYTES, MAX_UPLOAD_BYTES, meshBuilder} from './geometry.mjs';
+
 const MiB = 1024 ** 2;
-const MAX_PREVIEW_BYTES = 20 * MiB;
-const MAX_MODEL_BYTES = 20 * MiB;
+const MAX_MODEL_BYTES = 50 * MiB;
 const MAX_RELS_BYTES = 256 * 1024;
 const MAX_CD_BYTES = 2 * MiB;
 const MAX_ZIP_ENTRIES = 1024;
 const MAX_XML_DEPTH = 64;
-const MAX_XML_ELEMENTS = 250000;
+const MAX_XML_ELEMENTS = 1000000;
 const MAX_XML_ATTRS = 64;
 const MAX_XML_TOKEN = 65536;
 const MAX_OBJECTS = 10000;
-const MAX_VERTICES = 200000;
-const MAX_RESOURCE_TRIANGLES = 200000;
+const MAX_VERTICES = 400000;
+const MAX_RESOURCE_TRIANGLES = 650000;
 const MAX_BUILD_ITEMS = 10000;
 const MAX_COMPONENT_DEPTH = 32;
-const MAX_TRIANGLES = 50000;
+const MAX_TRIANGLES = 1000000;
 
 const CORE_NS = 'http://schemas.microsoft.com/3dmanufacturing/core/2015/02';
 const PRODUCTION_NS = 'http://schemas.microsoft.com/3dmanufacturing/production/2015/06';
@@ -578,25 +579,19 @@ function parseModelXml(modelBytes, totals, primary) {
   return { unitScale, objects, buildItems };
 }
 
-function buildGeometry(primary, models) {
+function buildGeometry(primary, models, measureOnly) {
   const {unitScale, buildItems} = primary;
-  const triangles = [];
-  const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+  const mesh = meshBuilder(measureOnly);
+  let emitted = 0, instances = 0;
   const visiting = new Set();
 
   function transformVertex(verts, idx, m) {
     const o = idx * 3, x = verts[o], y = verts[o + 1], z = verts[o + 2];
-    const p = [
+    return [
       (x * m[0] + y * m[3] + z * m[6] + m[9]) * unitScale,
       (x * m[1] + y * m[4] + z * m[7] + m[10]) * unitScale,
       (x * m[2] + y * m[5] + z * m[8] + m[11]) * unitScale,
     ];
-    for (let a = 0; a < 3; a++) {
-      check(Number.isFinite(p[a]), 'Nonfinite 3MF coordinate');
-      if (p[a] < min[a]) min[a] = p[a];
-      if (p[a] > max[a]) max[a] = p[a];
-    }
-    return p;
   }
 
   function emitObject(model, objectId, matrix, depth) {
@@ -620,12 +615,14 @@ function buildGeometry(primary, models) {
         const det = determinant3x3(matrix);
         check(Number.isFinite(det), 'Nonfinite 3MF transform matrix');
         const flip = det < 0, { vertices, triangles: indices } = obj.mesh;
+        check(++instances <= MAX_BUILD_ITEMS, '3MF instance limit exceeded');
+        emitted += indices.length / 3;
+        check(emitted <= MAX_TRIANGLES, '3MF expanded triangle limit exceeded');
         for (let i = 0; i < indices.length; i += 3) {
-          check(triangles.length < MAX_TRIANGLES, 'Preview limit: 50,000 triangles');
           const p0 = transformVertex(vertices, indices[i], matrix);
           const p1 = transformVertex(vertices, indices[i + 1], matrix);
           const p2 = transformVertex(vertices, indices[i + 2], matrix);
-          triangles.push(flip ? [p0, p2, p1] : [p0, p1, p2]);
+          mesh.add(flip ? [p0, p2, p1] : [p0, p1, p2]);
         }
       } else {
         throw Error('3MF object contains neither mesh nor components');
@@ -636,18 +633,13 @@ function buildGeometry(primary, models) {
   }
 
   for (const item of buildItems) emitObject(primary, item.objectId, item.transform, 0);
-  check(triangles.length, '3MF contains no build geometry');
-  const dimensions = max.map((v, a) => v - min[a]);
-  const span = Math.hypot(...dimensions);
-  check(span && Number.isFinite(span), 'Empty 3MF bounds');
-  const center = min.map((v, a) => v + dimensions[a] / 2);
-  check(center.every(Number.isFinite), 'Nonfinite 3MF center');
-  return { triangles, dimensions, center };
+  check(emitted, '3MF contains no build geometry');
+  return {...mesh.finish(), buildItems:buildItems.length};
 }
 
-export async function parse3MF(file) {
+export async function parse3MF(file, measureOnly = false) {
   check(file instanceof Blob && typeof file.size === 'number' && typeof file.slice === 'function', 'Expected a 3MF File');
-  check(file.size <= MAX_PREVIEW_BYTES, 'Preview limit: 20 MiB');
+  check(file.size <= (measureOnly ? MAX_UPLOAD_BYTES : MAX_PREVIEW_BYTES), 'Preview limit: 50 MiB');
 
   const { entries, cdOffset } = await readZipDirectory(file);
   const find = path => entries.get(path.toLowerCase());
@@ -677,5 +669,5 @@ export async function parse3MF(file) {
   for (const model of models.values()) {
     check(model.unitScale === primary.unitScale, 'Unsupported mixed 3MF model units');
   }
-  return buildGeometry(primary, models);
+  return buildGeometry(primary, models, measureOnly);
 }

@@ -77,7 +77,7 @@ class CatalogTests(unittest.TestCase):
         (self.source/'small.STL').write_bytes(b'model')
         (self.source/'photo.png').write_bytes(b'photo')
         with (self.source/'large.stl').open('wb') as stream:
-            stream.truncate(20*1024*1024+1)
+            stream.truncate(50*1024*1024+1)
         self.publish(artifacts=['large.stl','small.STL','photo.png'], thumbnail='photo.png')
         summary, = self.store.catalog()['projects']
         self.assertEqual(summary['stl']['name'], 'small.STL')
@@ -92,6 +92,13 @@ class CatalogTests(unittest.TestCase):
         summary, = self.store.catalog()['projects']
         self.assertIsNone(summary['stl'])
         self.assertEqual(summary['part_count'], 0)
+
+    def test_catalog_includes_3mf_at_preview_limit(self):
+        with (self.source/'plates.3mf').open('wb') as stream:
+            stream.truncate(50*1024*1024)
+        self.publish(artifacts=['plates.3mf'])
+        summary, = self.store.catalog()['projects']
+        self.assertEqual(summary['three_mf']['name'], 'plates.3mf')
 
     def test_reject_linked_root_and_invalid_queries(self):
         with self.assertRaises(BenchError):

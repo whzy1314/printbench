@@ -6,6 +6,7 @@
 !web/index.html
 !web/style.css
 !web/viewer.mjs
+!web/model-worker.mjs
 !web/preview.css
 !web/preview.mjs
 !web/comparison.mjs

@@ -13,7 +13,7 @@ export function partLists(projects) {
 
 export async function loadMesh(project, part, signal) {
   const format = /\.3mf$/i.test(part.name) ? '3MF' : 'STL';
-  if (part.bytes > MAX_PREVIEW_BYTES) throw Error('Preview limit: 20 MiB');
+  if (part.bytes > MAX_PREVIEW_BYTES) throw Error('Preview limit: 50 MiB');
   if (!globalThis.crypto?.subtle) throw Error('Open over HTTPS or localhost to verify models');
   const path = [project.id, 'revisions', project.revision, 'files', part.name].map(encodeURIComponent).join('/');
   const response = await fetch('/api/projects/' + path, {signal});
@@ -24,11 +24,11 @@ export async function loadMesh(project, part, signal) {
   signal.throwIfAborted();
   const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
   if (hash !== part.sha256) throw Error(format + ' hash mismatch');
-  return parseModel(part.name, buffer);
+  return parseModel(part.name, buffer, {signal});
 }
 
 export async function loadAssembly(project, parts, signal) {
-  if (parts.reduce((total,part)=>total+part.bytes,0)>MAX_PREVIEW_BYTES) throw Error('Assembly limit: 20 MiB');
+  if (parts.reduce((total,part)=>total+part.bytes,0)>MAX_PREVIEW_BYTES) throw Error('Assembly limit: 50 MiB');
   const meshes=[];
   let count=0;
   for (const part of parts) {
@@ -77,7 +77,9 @@ function describeMesh(panel, mesh, assembly, signal) {
   }, {signal});
   const row=element('div',undefined,'mesh-measures');
   if (panel.comparing) geometry.append(element('strong',project.revision));
-  row.append(element('span','Surface area · '+areaText),check);
+  if (mesh.sourceTriangles)
+    row.append(element('span','Dimensions use the full model. Surface area and mesh checks require a full-detail preview.'));
+  else row.append(element('span','Surface area · '+areaText),check);
   geometry.append(row,bounds,element('p','Declared · '+sizeText(project.dimensions_mm)+' mm'+tolerance,'muted'),result);
   if (assembly) geometry.append(element('p','All models in their original coordinates. Check that they share an origin.','muted'));
 }
@@ -169,7 +171,8 @@ function bindPart(panel, viewer, events, update) {
       if (signal.aborted) return;
       canvas.setAttribute('aria-label', project.revision+' · '+label+'. Use arrow keys to rotate or Home to reset.');
       viewer.setMesh(canvas, mesh);
-      status.textContent = sizeText(mesh.dimensions)+' mm · '+mesh.triangles.length.toLocaleString()+' triangles · SHA-256 verified';
+      const detail = mesh.sourceTriangles ? 'Simplified preview · '+mesh.sourceTriangles.toLocaleString()+' source' : mesh.triangles.length.toLocaleString();
+      status.textContent = sizeText(mesh.dimensions)+' mm · '+detail+' triangles · SHA-256 verified';
       describeMesh(panel,mesh,assembly,signal);
       panel.dimensions=mesh.dimensions;
       update();

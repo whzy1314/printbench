@@ -234,6 +234,7 @@ async function showArchive({spec, preview}, area) {
   canvas.setAttribute('role', 'img');
   canvas.setAttribute('aria-label', preview.name + '. Drag or use arrow keys to rotate. Home resets.');
   card.append(canvas, el('p', preview.name + ' · Drag or use arrow keys to rotate', 'muted'));
+  if (mesh.sourceTriangles) card.append(el('p', 'Simplified preview', 'muted'));
   const viewer = new STLViewer([canvas], saved('viewer.v1'));
   viewer.setMesh(canvas, mesh);
   return viewer;

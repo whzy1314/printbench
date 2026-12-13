@@ -70,7 +70,7 @@ test('preview only parses the selected verified revision artifact', async t => {
     assert.equal(options.signal, signal);
     return new Response(data);
   });
-  await assert.rejects(loadMesh(project, {...part, bytes:MAX_PREVIEW_BYTES+1}, signal), /20 MiB/);
+  await assert.rejects(loadMesh(project, {...part, bytes:MAX_PREVIEW_BYTES+1}, signal), /50 MiB/);
   assert.equal(mock.mock.callCount(), 0);
   assert.deepEqual((await loadMesh(project, part, signal)).dimensions, [30,20,3]);
   await assert.rejects(loadMesh(project, {...part, sha256:'0'.repeat(64)}, signal), /hash mismatch/);
@@ -143,13 +143,36 @@ test('surface finishes modify highlights and wireframe never fills the model', (
   assert.equal(ctx.strokeStyle,'rgb(60,120,160)');
 });
 
-test('ASCII and binary parser enforce triangle and size limits', () => {
-  const ascii = new TextEncoder().encode('solid a\n' + 'vertex 0 0 1\n'.repeat(50000*3+1) + 'endsolid a');
-  assert.throws(() => parseSTL(ascii.buffer), /50,000/);
+test('dense STL previews measure every triangle and bound drawing complexity', () => {
+  const ascii = new TextEncoder().encode('solid a\n' +
+    'vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n'.repeat(50000) +
+    'vertex 50 0 1\nvertex 50 0 1.0001\nvertex 50 0 1.0002\nendsolid a');
+  const small = parseSTL(ascii.buffer);
+  assert.equal(small.sourceTriangles,50001);
+  assert.equal(small.triangles.length,1);
+  assert.deepEqual(small.dimensions,[50,1,1.0002]);
   const data = new ArrayBuffer(84 + 50001*50);
-  new DataView(data).setUint32(80,50001,true);
-  assert.throws(() => parseSTL(data), /50,000/);
-  assert.throws(() => parseSTL(new ArrayBuffer(MAX_PREVIEW_BYTES+1)), /20 MiB/);
+  const view = new DataView(data);
+  view.setUint32(80,50001,true);
+  for(let i=0;i<50001;i++){
+    view.setFloat32(96+i*50,i,true);
+    view.setFloat32(112+i*50,4,true);
+    view.setFloat32(128+i*50,8,true);
+  }
+  const dense = parseSTL(data);
+  assert.equal(dense.sourceTriangles,50001);
+  assert.deepEqual(dense.dimensions,[50000,4,8]);
+  assert.ok(dense.triangles.length<=50000);
+  view.setFloat32(96+50000*50,NaN,true);
+  assert.throws(()=>parseSTL(data),/Nonfinite/);
+});
+
+test('STL preview accepts exactly 50 MiB and rejects the next byte', () => {
+  assert.equal(MAX_PREVIEW_BYTES,50*1024**2);
+  const bytes=new Uint8Array(MAX_PREVIEW_BYTES).fill(32);
+  bytes.set(new TextEncoder().encode('solid a\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendsolid a'));
+  assert.deepEqual(parseSTL(bytes.buffer).dimensions,[1,1,0]);
+  assert.throws(()=>parseSTL(new ArrayBuffer(MAX_PREVIEW_BYTES+1)),/50 MiB/);
 });
 
 test('either canvas drives both cameras, coalesces frames and releases listeners on teardown', t => {

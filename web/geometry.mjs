@@ -1,7 +1,60 @@
-// All calculations use the coordinates in the STL, assumed to be millimetres.
+// All geometry is in millimetres. STL coordinates are assumed to use mm.
 const orientations = [[0,1,2],[1,0,2],[0,2,1],[2,1,0],[1,2,0],[2,0,1]];
 export const BOUNDS_TOLERANCE = 0.1;
 export const ASSEMBLY_TRIANGLES = 50000;
+export const MAX_PREVIEW_BYTES = 50 * 1024 ** 2;
+export const MAX_UPLOAD_BYTES = 64 * 1024 ** 2;
+
+// Measure every transformed vertex. Keep small meshes intact, then progressively
+// cluster nearby vertices for drawing only. A cell uses its first real vertex.
+export function meshBuilder(measureOnly = false) {
+  const min = [Infinity,Infinity,Infinity], max = [-Infinity,-Infinity,-Infinity];
+  let triangles = [], count = 0, step = 0;
+  const cells = new Map(), faces = new Set();
+  function cluster(triangle) {
+    const keys = triangle.map(p => p.map(x => Math.round(x / step)).join(','));
+    const [a,b,c] = keys;
+    if (a === b || b === c || c === a) return;
+    const face = keys.join('/');
+    if (faces.has(face)) return;
+    faces.add(face);
+    triangles.push(keys.map((key,i) => {
+      if (!cells.has(key)) cells.set(key,triangle[i]);
+      return cells.get(key);
+    }));
+  }
+  function add(triangle) {
+    count++;
+    for (const p of triangle) for (let i=0;i<3;i++) {
+      if (!Number.isFinite(p[i])) throw Error('Nonfinite model coordinate');
+      min[i] = Math.min(min[i],p[i]);
+      max[i] = Math.max(max[i],p[i]);
+    }
+    if (measureOnly) return;
+    if (step) cluster(triangle);
+    else triangles.push(triangle);
+    while (triangles.length > ASSEMBLY_TRIANGLES) {
+      const span = Math.max(...max.map((x,i) => x-min[i]));
+      step = Math.max(step*2, span/1024, Number.MIN_VALUE);
+      const prior = triangles;
+      triangles = [];
+      cells.clear();
+      faces.clear();
+      for (const face of prior) cluster(face);
+    }
+  }
+  function finish() {
+    const dimensions = max.map((x,i) => x-min[i]);
+    const span = Math.hypot(...dimensions);
+    if (!count || !span || !Number.isFinite(span)) throw Error('Empty or invalid model bounds');
+    const center = min.map((x,i) => x+dimensions[i]/2);
+    const mesh = {triangles, dimensions, center};
+    if (step) mesh.sourceTriangles = count;
+    if (!triangles.length) mesh.previewError = measureOnly ? 'Preview limit: 50 MiB.' : 'Too much detail to draw.';
+    return mesh;
+  }
+  return {add, finish};
+}
 
 export function compareBounds(actual, declared, partOnly=false) {
   if (partOnly) return 'part';
@@ -24,6 +77,11 @@ export function assemble(meshes) {
   }
   const triangles = meshes.flatMap(mesh=>mesh.triangles);
   const min=[Infinity,Infinity,Infinity], max=[-Infinity,-Infinity,-Infinity];
+  // Simplification may remove an extreme vertex. Include the original bounds.
+  for (const mesh of meshes) if (mesh.sourceTriangles) for (let i=0;i<3;i++) {
+    min[i]=Math.min(min[i],mesh.center[i]-mesh.dimensions[i]/2);
+    max[i]=Math.max(max[i],mesh.center[i]+mesh.dimensions[i]/2);
+  }
   for (const triangle of triangles) for (const v of triangle) for (let i=0;i<3;i++) {
     min[i]=Math.min(min[i],v[i]);
     max[i]=Math.max(max[i],v[i]);
@@ -31,7 +89,10 @@ export function assemble(meshes) {
   const dimensions=max.map((n,i)=>n-min[i]);
   const span=Math.hypot(...dimensions);
   if (!span || !Number.isFinite(span)) throw Error('Invalid assembly bounds');
-  return {triangles, dimensions, center:min.map((n,i)=>n+dimensions[i]/2)};
+  const result = {triangles, dimensions, center:min.map((n,i)=>n+dimensions[i]/2)};
+  if (meshes.some(mesh=>mesh.sourceTriangles))
+    result.sourceTriangles = meshes.reduce((n,m)=>n+(m.sourceTriangles ?? m.triangles.length),0);
+  return result;
 }
 
 function normal([a,b,c]) {
@@ -41,6 +102,7 @@ function normal([a,b,c]) {
 }
 
 export function surfaceArea(mesh) {
+  if (mesh.sourceTriangles || mesh.previewError) return null;
   let area=0;
   for (const triangle of mesh.triangles) area+=Math.hypot(...normal(triangle))/2;
   return Number.isFinite(area) ? area : null;
@@ -52,7 +114,8 @@ function unavailable(message) {
 
 // Exact vertex identity avoids sealing small gaps by rounding. Each directed
 // triangle (a,b,c) contributes b→c to the fan around a, and cyclically for b,c.
-export function checkMesh({triangles,center}) {
+export function checkMesh({triangles,center,sourceTriangles}) {
+  if (sourceTriangles) return unavailable('Mesh checks require a full-detail preview.');
   if (!triangles.length) return unavailable('No triangles.');
   const vertices=new Map(), fans=[], edges=new Map();
   function index(v) {

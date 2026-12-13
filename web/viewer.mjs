@@ -1,48 +1,67 @@
-export const MAX_PREVIEW_BYTES = 20 * 1024 * 1024;
-const MAX_TRIANGLES = 50000;
+import {MAX_PREVIEW_BYTES, MAX_UPLOAD_BYTES, meshBuilder} from './geometry.mjs';
+export {MAX_PREVIEW_BYTES};
 
-// Local selections are Files. Verified downloads and ZIP entries are already in memory.
-export async function parseModel(name, data) {
-  if ((data.size ?? data.byteLength) > MAX_PREVIEW_BYTES) throw Error('Preview limit: 20 MiB');
+// Run archive expansion and large STL scans off the UI thread. A worker lives
+// only for this selection, so switching parts can also cancel the CPU work.
+export async function parseModel(name, data, {upload = false, signal} = {}) {
+  const size = data.size ?? data.byteLength;
+  if (size > (upload ? MAX_UPLOAD_BYTES : MAX_PREVIEW_BYTES)) throw Error('Preview limit: 50 MiB');
+  signal?.throwIfAborted();
+  const measureOnly = size > MAX_PREVIEW_BYTES;
+  if (typeof window !== 'undefined' && typeof Worker === 'function' &&
+      (size > 2*1024**2 || /\.3mf$/i.test(name))) {
+    const worker = new Worker(new URL('./model-worker.mjs', import.meta.url), {type:'module'});
+    let abort;
+    try {
+      return await new Promise((resolve,reject) => {
+        abort = () => reject(signal.reason);
+        signal?.addEventListener('abort',abort,{once:true});
+        worker.onerror = () => reject(Error('Could not read the model in this browser.'));
+        worker.onmessage = ({data}) => data.error ? reject(Error(data.error)) : resolve(data.mesh);
+        worker.postMessage({name,data,upload}, data instanceof ArrayBuffer ? [data] : []);
+      });
+    } finally {
+      signal?.removeEventListener('abort',abort);
+      worker.terminate();
+    }
+  }
+  let mesh;
   if (/\.3mf$/i.test(name)) {
     const {parse3MF} = await import('./three-mf.mjs');
-    return parse3MF(data instanceof Blob ? data : new Blob([data]));
+    mesh = await parse3MF(data instanceof Blob ? data : new Blob([data]), measureOnly);
+  } else {
+    mesh = parseSTL(data instanceof ArrayBuffer ? data : await data.arrayBuffer(), measureOnly);
   }
-  return parseSTL(data instanceof ArrayBuffer ? data : await data.arrayBuffer());
+  if (mesh.previewError && !upload) throw Error(mesh.previewError);
+  return mesh;
 }
 
-export function parseSTL(buffer) {
-  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength > MAX_PREVIEW_BYTES) throw Error('Preview limit: 20 MiB');
-  let triangles = [];
+export function parseSTL(buffer, measureOnly = false) {
+  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength > (measureOnly ? MAX_UPLOAD_BYTES : MAX_PREVIEW_BYTES))
+    throw Error('Preview limit: 50 MiB');
+  const mesh = meshBuilder(measureOnly);
   if (buffer.byteLength >= 84) {
     const view = new DataView(buffer), count = view.getUint32(80,true);
     if (84 + count*50 === buffer.byteLength) {
-      if (!count || count > MAX_TRIANGLES) throw Error('Preview limit: 50,000 triangles');
       for (let i=0;i<count;i++) {
-        triangles.push(Array.from({length:3},(_,v)=>Array.from({length:3},(_,a)=>view.getFloat32(96+i*50+v*12+a*4,true))));
+        mesh.add(Array.from({length:3},(_,v)=>Array.from({length:3},(_,a)=>view.getFloat32(96+i*50+v*12+a*4,true))));
       }
+      return mesh.finish();
     }
   }
-  if (!triangles.length) {
-    const text = new TextDecoder('utf-8',{fatal:true}).decode(buffer).trim();
-    if (!/^solid(?:\s|$)/.test(text) || !/endsolid[^\n]*$/.test(text)) throw Error('Invalid or truncated STL');
-    const vertices = [];
-    for (const match of text.matchAll(/\bvertex\s+(\S+)\s+(\S+)\s+(\S+)/g)) {
-      if (vertices.length >= MAX_TRIANGLES * 3) throw Error('Preview limit: 50,000 triangles');
-      vertices.push(match.slice(1).map(Number));
+  const text = new TextDecoder('utf-8',{fatal:true}).decode(buffer).trim();
+  if (!/^solid(?:\s|$)/.test(text) || !/endsolid[^\n]*$/.test(text)) throw Error('Invalid or truncated STL');
+  let vertices = [], count = 0;
+  for (const match of text.matchAll(/\bvertex\s+(\S+)\s+(\S+)\s+(\S+)/g)) {
+    vertices.push(match.slice(1).map(Number));
+    if (vertices.length === 3) {
+      if (++count > 1350000) throw Error('STL triangle count limit exceeded');
+      mesh.add(vertices);
+      vertices = [];
     }
-    if (!vertices.length || vertices.length%3) throw Error('Invalid STL triangle count');
-    for(let i=0;i<vertices.length;i+=3) triangles.push(vertices.slice(i,i+3));
   }
-  const min=[Infinity,Infinity,Infinity], max=[-Infinity,-Infinity,-Infinity];
-  for(const triangle of triangles) for(const v of triangle) for(let a=0;a<3;a++) {
-    if(!Number.isFinite(v[a])) throw Error('Nonfinite STL coordinate');
-    min[a]=Math.min(min[a],v[a]); max[a]=Math.max(max[a],v[a]);
-  }
-  const dimensions=max.map((v,a)=>v-min[a]);
-  const span = Math.hypot(...dimensions);
-  if (!span || !Number.isFinite(span)) throw Error('Empty STL bounds');
-  return {triangles,dimensions,center:min.map((v,a)=>v+dimensions[a]/2)};
+  if (vertices.length || !count) throw Error('Invalid STL triangle count');
+  return mesh.finish();
 }
 
 export const VIEWS = {

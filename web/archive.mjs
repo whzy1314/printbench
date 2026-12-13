@@ -1,3 +1,4 @@
+import {MAX_PREVIEW_BYTES, MAX_UPLOAD_BYTES} from './geometry.mjs';
 // Read only the flat, uncompressed format emitted by printbench.export.
 // No extraction, decompression, links, data descriptors, path resolution or requests.
 const MiB = 1024 ** 2;
@@ -118,14 +119,14 @@ export async function inspectArchive(archive, retainFiles = false) {
   // Snapshot only publishable exports. A disk-backed slice may change or
   // become unreadable between verification and the user's restore action.
   const size = manifest.artifacts.reduce((sum, file) => sum + file.bytes, 0);
-  const files = retainFiles && size <= 64 * MiB ? [] : null;
+  const files = retainFiles && size <= MAX_UPLOAD_BYTES ? [] : null;
   for (const file of manifest.artifacts) {
     const bytes = await checked(file.name);
     const digest = await crypto.subtle.digest('SHA-256', bytes);
     const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
     requireArchive(hash === file.sha256, 'SHA-256 mismatch for ' + file.name + '.');
     if (files) files.push(new File([bytes], file.name));
-    if (!preview && /\.(stl|3mf)$/i.test(file.name) && file.bytes <= 20 * MiB)
+    if (!preview && /\.(stl|3mf)$/i.test(file.name) && file.bytes <= MAX_PREVIEW_BYTES)
       preview = {name:file.name, buffer:bytes.buffer};
   }
   return {spec, preview, files};

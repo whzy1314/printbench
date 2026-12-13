@@ -965,3 +965,72 @@ test('flat assemblies can be previewed but need a manual thickness',async t=>{
   assert.equal(await button('Use these dimensions').count(),0);
   assert.equal(await page.getByLabel('Z (mm)').inputValue(),'');
 });
+
+test('a dense 3MF with large attachments measures the whole layout and publishes the original',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  page.setDefaultTimeout(15000);
+  const path=join(dir,'plates.3mf');
+  execFileSync('python3',['-c',`
+from zipfile import ZipFile, ZIP_DEFLATED
+import sys
+with ZipFile(sys.argv[1], 'w') as z:
+    z.writestr('Auxiliaries/guide.pdf',bytes(21*1024*1024))
+    z.writestr('3D/3dmodel.model', """<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+      <resources><object id="1"><mesh><vertices>
+        <vertex x="0" y="0" z="0"/><vertex x="5" y="0" z="0"/><vertex x="0" y="6" z="0"/><vertex x="0" y="0" z="3"/>
+      </vertices><triangles>""" + '<triangle v1="0" v2="2" v3="1"/>'*254034 + """
+        <triangle v1="0" v2="1" v3="3"/>
+      </triangles></mesh></object></resources><build>
+        <item objectid="1"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 85 0 0"/>
+      </build></model>""",compress_type=ZIP_DEFLATED)
+`,path]);
+  await page.goto(url+'/?view=import');
+  await page.locator('input[type=file]').setInputFiles(path);
+  await page.getByRole('img',{name:/plates.3mf/}).waitFor();
+  await page.getByText(/Simplified preview/).waitFor();
+  await page.getByText(/spacing between/).waitFor();
+  assert.deepEqual(await page.locator('.upload-bounds input').evaluateAll(xs=>xs.map(x=>x.valueAsNumber)),[90,6,3]);
+  await page.getByLabel('Description',{exact:true}).fill('Two plates');
+  await click('Publish project');
+  await page.waitForURL('**/?project=plates&revision=r1');
+  await page.getByText(/Simplified preview.*SHA-256 verified/).waitFor();
+  assert.equal(await page.getByRole('button',{name:/Check mesh/}).count(),0);
+  const manifest=await (await page.request.get(url+'/api/projects/plates')).json();
+  assert.deepEqual(manifest.dimensions_mm,[90,6,3]);
+  assert.equal(manifest.artifacts[0].sha256,require('node:crypto').createHash('sha256').update(fs.readFileSync(path)).digest('hex'));
+});
+
+test('a model above 50 MiB can supply dimensions without drawing or manual input',async t=>{
+  const {url,page,dir}=await workspace(t);
+  const path=join(dir,'large.stl');
+  const data=Buffer.from(tetrahedron(41));
+  fs.writeFileSync(path,Buffer.concat([data,Buffer.alloc(50*1024*1024,32)]));
+  await page.goto(url+'/?view=import');
+  await page.locator('input[type=file]').setInputFiles(path);
+  await page.getByText(/Preview limit: 50 MiB/).waitFor();
+  assert.equal(await page.getByLabel('X (mm)').inputValue(),'41');
+  assert.equal(await page.locator('canvas').count(),0);
+});
+
+test('removing a model cancels its worker and leaves a same-name replacement measurable',async t=>{
+  const {url,page}=await workspace(t);
+  await page.goto(url+'/?view=import');
+  await page.evaluate(()=>{
+    const OriginalWorker=window.Worker;
+    window.Worker=class extends OriginalWorker {
+      postMessage(){ window.startedScan=true; }
+      terminate(){ window.stoppedScan=true; super.terminate(); }
+    };
+  });
+  const picker=page.locator('input[type=file]');
+  await picker.setInputFiles({name:'large.stl',mimeType:'model/stl',buffer:Buffer.alloc(3*1024*1024)});
+  await page.waitForFunction(()=>window.startedScan);
+  const x=page.getByLabel('X (mm)');
+  assert.match(await x.evaluate(n=>n.validationMessage),/Measuring/);
+  await page.getByRole('button',{name:'Remove large.stl'}).click();
+  await page.waitForFunction(()=>window.stoppedScan);
+  await picker.setInputFiles(offsetPart('large.stl',0));
+  await page.getByRole('img',{name:/large.stl/}).waitFor();
+  assert.equal(await x.inputValue(),'10');
+  assert.equal(await x.evaluate(n=>n.validationMessage),'');
+});

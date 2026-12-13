@@ -440,7 +440,7 @@ test('rejects DTD, entities, external resources, and excessive XML complexity', 
       'excessive XML element count',
       buildZip([{
         name: '3D/3dmodel.model',
-        data: `<model xmlns="${CORE_NS}">${'<metadata/>'.repeat(250005)}</model>`,
+        data: `<model xmlns="${CORE_NS}">${'<metadata/>'.repeat(1000005)}</model>`,
         method: 8,
       }]),
     ],
@@ -461,11 +461,11 @@ test('rejects DTD, entities, external resources, and excessive XML complexity', 
 });
 
 test('rejects oversized inputs, ZIP bombs, corrupted ZIPs, unsupported ZIP features, and unsafe paths', async () => {
-  // 20 MiB + 1 byte File (constructed in browser without transferring 20 MiB over IPC)
+  // 50 MiB + 1 byte File (constructed in browser without transferring 50 MiB over IPC)
   const oversized = await page.evaluate(async () => {
     const { parse3MF } = await import('/three-mf.mjs');
     const blob = new Blob([new Uint8Array(1024 * 1024)]);
-    const parts = Array.from({ length: 20 }, () => blob);
+    const parts = Array.from({ length: 50 }, () => blob);
     parts.push(new Uint8Array([1]));
     const file = new File(parts, 'huge.3mf');
     try {
@@ -476,10 +476,10 @@ test('rejects oversized inputs, ZIP bombs, corrupted ZIPs, unsupported ZIP featu
     }
   });
   assert.equal(oversized.ok, false);
-  assert.match(oversized.message, /20 MiB/i);
+  assert.match(oversized.message, /50 MiB/i);
 
-  // Decompression bomb: 21 MiB of zeros compresses to ~21 KiB, with a lying small uncompSize header too.
-  const bombPayload = Buffer.alloc(21 * 1024 * 1024, 0x20);
+  // Decompression bomb: 51 MiB of zeros compresses to ~51 KiB, with a lying small uncompSize header too.
+  const bombPayload = Buffer.alloc(51 * 1024 * 1024, 0x20);
   const bombCompressed = deflateRawSync(bombPayload);
   const bombHonest = buildZip([{ name: '3D/3dmodel.model', data: bombPayload, compressed: bombCompressed, method: 8 }]);
   const bombLying = buildZip([{
@@ -528,8 +528,8 @@ test('rejects unsupported 3MF extensions, circular components, triangle limit bo
   <build><item objectid="18"/></build>
 </model>`;
 
-  // Direct 50,001 triangles
-  const overLimitTris = '<triangle v1="0" v2="1" v3="2"/>'.repeat(50001);
+  // Direct 650,001 triangles
+  const overLimitTris = '<triangle v1="0" v2="1" v3="2"/>'.repeat(650001);
   const overLimitXml = `<?xml version="1.0" encoding="UTF-8"?>
 <model xmlns="${CORE_NS}">
   <resources><object id="1" type="model"><mesh>
@@ -609,8 +609,8 @@ test('rejects unsupported 3MF extensions, circular components, triangle limit bo
   <build><item objectid="1"/></build>
 </model>`,
     ],
-    ['exponential instancing > 50k triangles', instancingBombXml],
-    ['direct 50,001 triangles', overLimitXml],
+    ['exponential instancing > 10k mesh instances', instancingBombXml],
+    ['direct 650,001 triangles', overLimitXml],
     ['non-finite coordinate NaN', tetraModelXml().replace('x="20"', 'x="NaN"')],
     ['overflow coordinate under meter unit', tetraModelXml({ unit: 'meter' }).replace('x="20"', 'x="1e307"')],
     ['invalid transform length', tetraModelXml({ transform: '1 0 0 0 1 0' })],
@@ -704,7 +704,7 @@ test('Production references reject unsafe targets, missing objects, cycles, mixe
 });
 
 test('Production model XML shares one decompression limit across the archive', async () => {
-  const padding = ' '.repeat(10 * 1024 * 1024);
+  const padding = ' '.repeat(25 * 1024 * 1024);
   const result = await parseInBrowser(buildZip([
     {name:'3D/3dmodel.model', data:assemblyXml(['/3D/a.model','/3D/b.model'])},
     {name:'3D/a.model', data:partXml + padding, method:8},

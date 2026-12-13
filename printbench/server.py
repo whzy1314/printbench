@@ -15,6 +15,7 @@ WEB = Path(__file__).resolve().parent.parent / 'web'
 HOSTNAME = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?')
 STATIC = {'/':('index.html','text/html; charset=utf-8'),
           '/app.js':('app.js','text/javascript; charset=utf-8'),
+          '/model-worker.mjs':('model-worker.mjs','text/javascript; charset=utf-8'),
           '/viewer.mjs':('viewer.mjs','text/javascript; charset=utf-8'),
           '/preview.mjs':('preview.mjs','text/javascript; charset=utf-8'),
           '/comparison.mjs':('comparison.mjs','text/javascript; charset=utf-8'),
