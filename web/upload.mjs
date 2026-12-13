@@ -211,7 +211,7 @@ function filePanel(panel, source, axes, hint, result) {
       if (bad) failure = 'Cannot measure ' + bad.file.name + '.';
       else if (parts.every(part => part.dimensions)) {
         dimensions = assemblyDimensions(parts);
-        if (!usable(dimensions)) failure = 'The assembly has no usable overall size.';
+        if (!dimensions.every(Number.isFinite)) failure = 'The assembly has no usable overall size.';
       }
       combined.textContent = failure || (dimensions ? sizeText(dimensions) : 'Measuring…');
     }
@@ -295,6 +295,7 @@ function filePanel(panel, source, axes, hint, result) {
   }
 
   return (files, remove) => {
+    const previous = parts;
     for (const file of records.keys()) if (!files.includes(file)) records.delete(file);
     list.replaceChildren();
     parts = [];
@@ -327,7 +328,14 @@ function filePanel(panel, source, axes, hint, result) {
     if (pinned !== 'manual' && !find(pinned) && !(pinned === 'assembly' && !summary.hidden)) pinned = null;
     source.value = pinned || automatic();
     updateSizes();
-    show(source.value === 'manual' ? (find(selected) ? selected : parts[0]?.file.name) : source.value);
+    // Changing a supporting file should leave the current canvas and camera intact.
+    const changed = previous.length !== parts.length || parts.some((p,i) => p !== previous[i]);
+    const newAssembly = previous.length < 2 && parts.length > 1 && source.value === 'assembly';
+    const keep = selected === 'assembly' ? !summary.hidden : find(selected);
+    if (!keep || newAssembly) {
+      const next = source.value === 'manual' ? automatic() : source.value;
+      show(next === 'manual' ? undefined : next);
+    } else if (changed && selected === 'assembly') show(selected);
     pump();
   };
 }

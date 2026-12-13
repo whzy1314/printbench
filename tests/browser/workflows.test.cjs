@@ -930,3 +930,38 @@ test('Settings identifies the running PrintBench software version',async t=>{
   await page.goto(url+'/?view=settings');
   await page.getByText(/^PrintBench v\d+\.\d+\.\d+$/).waitFor();
 });
+
+test('attachment changes preserve the active preview and manual assembly choice',async t=>{
+  const {url,page,dir,click}=await workspace(t);
+  await page.goto(url+'/?view=import');
+  const picker=page.locator('input[type=file]');
+  await picker.setInputFiles([join(dir,'box.stl'),join(dir,'lid.STL')]);
+  await page.getByRole('img',{name:/Assembly/}).waitFor();
+  await click('lid.STL');
+  const part=await page.getByRole('img',{name:/lid.STL/}).elementHandle();
+  await picker.setInputFiles(join(dir,'report.txt'));
+  assert.ok(await part.evaluate(node=>node.isConnected));
+  await click('Assembly (all parts)');
+  const assembly=await page.getByRole('img',{name:/Assembly/}).elementHandle();
+  await page.getByLabel('X (mm)').fill('65');
+  await click('Remove report.txt');
+  assert.ok(await assembly.evaluate(node=>node.isConnected));
+  await picker.setInputFiles(offsetPart('extra.stl',75));
+  await page.getByRole('img',{name:/Assembly/}).waitFor();
+  await page.getByText('85 × 12 × 8 mm',{exact:true}).waitFor();
+  assert.equal(await page.getByLabel('X (mm)').inputValue(),'65');
+  await page.setViewportSize({width:360,height:740});
+  assert.ok(await page.getByLabel('Dimension source',{exact:true}).evaluate(n=>parseFloat(getComputedStyle(n).fontSize)>=16));
+});
+
+test('flat assemblies can be previewed but need a manual thickness',async t=>{
+  const {url,page,button}=await workspace(t);
+  await page.goto(url+'/?view=import');
+  const buffer=Buffer.from('solid plane\nvertex 0 0 0\nvertex 10 0 0\nvertex 0 12 0\nendsolid plane');
+  await page.locator('input[type=file]').setInputFiles(['a.stl','b.stl'].map(name=>({name,buffer,mimeType:'model/stl'})));
+  await page.locator('.upload-list').getByText('10 × 12 × 0 mm').first().waitFor();
+  await page.getByText(/No usable size|no usable overall size/).waitFor();
+  assert.equal(await page.getByRole('img',{name:/Assembly/}).count(),1);
+  assert.equal(await button('Use these dimensions').count(),0);
+  assert.equal(await page.getByLabel('Z (mm)').inputValue(),'');
+});

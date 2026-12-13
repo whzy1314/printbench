@@ -150,7 +150,7 @@
   .upload-drop.has-file > svg { display: none; }
   .upload-drop.has-file h2 { width: 100%; }
   .upload-drop.has-file button { margin-left: 0; }
-  .upload-form :is(input,textarea) { font-size: 16px; }
+  .upload-form :is(input,textarea,select) { font-size: 16px; }
 }
 .upload-part { display: grid; min-width: 0; gap: 3px; }
 .upload-part small { padding-left: 8px; font-variant-numeric: tabular-nums; }

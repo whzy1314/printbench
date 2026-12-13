@@ -713,3 +713,16 @@ test('Production model XML shares one decompression limit across the archive', a
   assert.equal(result.ok, false);
   assert.match(result.message, /size limit/i);
 });
+
+test('Production components can omit build while the primary model still needs it', async () => {
+  const resources = partXml.replace('<build/>', '');
+  const result = await parseInBrowser(buildZip([
+    {name:'3D/3dmodel.model', data:assemblyXml(['/3D/a.model'])},
+    {name:'3D/a.model', data:resources},
+  ]));
+  assert.ok(result.ok, result.message);
+  closeTo(result.mesh.dimensions, [20,12,8]);
+  const missing = await parseInBrowser(buildZip([{name:'3D/3dmodel.model', data:resources}]));
+  assert.equal(missing.ok, false);
+  assert.match(missing.message, /build/);
+});

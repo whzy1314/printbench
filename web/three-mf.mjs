@@ -457,7 +457,7 @@ function componentPath(attrs) {
   return validateZipPath(value.slice(1)).toLowerCase();
 }
 
-function parseModelXml(modelBytes, totals) {
+function parseModelXml(modelBytes, totals, primary) {
   let unitScale = 1, hasResources = false, hasBuild = false;
   let skipDepth = 0, currentObject = null;
   const objects = new Map(), buildItems = [], path = [];
@@ -574,7 +574,7 @@ function parseModelXml(modelBytes, totals) {
     }
   });
 
-  check(hasResources && hasBuild, '3MF model missing resources or build section');
+  check(hasResources && (!primary || hasBuild), '3MF model missing resources or build section');
   return { unitScale, objects, buildItems };
 }
 
@@ -658,13 +658,14 @@ export async function parse3MF(file) {
   const models = new Map();
   const totals = {objects:0, items:0, vertices:0, triangles:0, elements:0};
   let remaining = MAX_MODEL_BYTES;
-  const pending = new Set([modelPath.toLowerCase()]);
+  const primaryPath = modelPath.toLowerCase();
+  const pending = new Set([primaryPath]);
   for (const path of pending) {
     const entry = find(path);
     check(entry, `Missing 3MF model file: ${path}`);
     const bytes = await extractEntry(file, entry, cdOffset, remaining);
     remaining -= bytes.byteLength;
-    const model = parseModelXml(bytes, totals);
+    const model = parseModelXml(bytes, totals, path === primaryPath);
     models.set(path, model);
     for (const obj of model.objects.values()) {
       for (const component of obj.components || []) {
@@ -672,7 +673,7 @@ export async function parse3MF(file) {
       }
     }
   }
-  const primary = models.get(modelPath.toLowerCase());
+  const primary = models.get(primaryPath);
   for (const model of models.values()) {
     check(model.unitScale === primary.unitScale, 'Unsupported mixed 3MF model units');
   }
