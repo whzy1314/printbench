@@ -679,6 +679,11 @@ with ZipFile(sys.argv[1], 'w', ZIP_DEFLATED) as z:
   await page.locator('input[type=file]').setInputFiles(path);
   await page.locator('canvas[role=img]').waitFor();
   assert.equal(await page.getByLabel('X (mm)').inputValue(),'9');
+  await page.locator('input[type=file]').setInputFiles(offsetPart('side.stl',-12));
+  await page.getByRole('img',{name:/Assembly/}).waitFor();
+  assert.equal(await page.getByLabel('X (mm)').inputValue(),'21');
+  await click('Remove side.stl');
+  assert.equal(await page.getByLabel('X (mm)').inputValue(),'9');
   await page.getByLabel('Description',{exact:true}).fill('Small fixture');
   await click('Publish project');
   await page.waitForURL('**/?project=fixture&revision=r1');
@@ -786,8 +791,9 @@ test('returning to a loading part cannot replace a newer size choice',async t=>{
   await click('lid.STL');
   await click('Use these dimensions');
   await click('box.stl');
-  const preview=await page.getByRole('img',{name:/box.stl/}).elementHandle();
+  // Re-selecting a pending file now reuses the original read.
   await page.evaluate(()=>window.finishFirstRead());
+  const preview=await page.getByRole('img',{name:/box.stl/}).elementHandle();
   await page.waitForLoadState('networkidle');
   assert.equal(await page.getByLabel('X (mm)').inputValue(),'11');
   assert.ok(await preview.evaluate(node=>node.isConnected));
@@ -799,11 +805,128 @@ test('a committed publication stays locked until the new page opens',async t=>{
   await page.locator('input[type=file]').setInputFiles(join(dir,'lid.STL'));
   await page.locator('canvas[role=img]').waitFor();
   await page.getByLabel('Description',{exact:true}).fill('Lid');
+  await page.getByLabel('X (mm)').fill('123');
   await page.evaluate(()=>{
     const submit=document.querySelector('.upload-form .primary');
+    document.querySelector('.upload-form').addEventListener('submit',()=>{
+      document.querySelector('.upload-files .archive-project button').click();
+      sessionStorage.setItem('source',document.querySelector('[aria-label="Dimension source"]').value);
+    });
     window.addEventListener('pagehide',()=>sessionStorage.setItem('locked',String(submit.disabled)));
   });
   await click('Publish project');
   await page.waitForURL('**/?project=lid&revision=r1');
   assert.equal(await page.evaluate(()=>sessionStorage.getItem('locked')),'true');
+  assert.equal(await page.evaluate(()=>sessionStorage.getItem('source')),'manual');
+});
+
+function offsetPart(name, dx) {
+  const stl=tetrahedron(10).replace(/vertex (\d+) /g,(_,x)=>'vertex '+(Number(x)+dx)+' ');
+  return {name, mimeType:'model/stl', buffer:Buffer.from(stl)};
+}
+
+test('upload measures each part and publishes the assembly in original coordinates',async t=>{
+  const {url,page,click,fits}=await workspace(t,true);
+  await page.goto(url+'/?view=import');
+  const picker=page.locator('input[type=file]');
+  const source=page.getByLabel('Dimension source',{exact:true});
+  const x=page.getByLabel('X (mm)');
+  await picker.setInputFiles(offsetPart('left.stl',-20));
+  await page.locator('.upload-list').getByText('10 × 12 × 8 mm').waitFor();
+  assert.equal(await x.inputValue(),'10');
+  await picker.setInputFiles(offsetPart('right.STL',30));
+  await page.getByRole('img',{name:/Assembly/}).waitFor();
+  assert.equal(await page.locator('.upload-list').getByText('10 × 12 × 8 mm').count(),2);
+  assert.equal(await source.inputValue(),'assembly');
+  assert.equal(await x.inputValue(),'60');
+  await click('left.stl');
+  await page.getByRole('img',{name:/left.stl/}).waitFor();
+  assert.equal(await x.inputValue(),'60');
+  await source.selectOption({label:'right.STL'});
+  assert.equal(await x.inputValue(),'10');
+  await page.getByRole('img',{name:/right.STL/}).waitFor();
+  await picker.setInputFiles(offsetPart('extra.stl',80));
+  await page.locator('.upload-files').getByText('110 × 12 × 8 mm',{exact:true}).waitFor();
+  assert.equal(await x.inputValue(),'10');
+  await click('Assembly (all parts)');
+  await click('Use these dimensions');
+  assert.equal(await x.inputValue(),'110');
+  await click('Remove extra.stl');
+  await page.getByRole('img',{name:/Assembly/}).waitFor();
+  assert.equal(await x.inputValue(),'60');
+  await page.setViewportSize({width:360,height:760});
+  await fits();
+  await page.getByLabel('Description',{exact:true}).fill('Two parts');
+  await click('Publish project');
+  await page.waitForURL('**/?project=left&revision=r1');
+  const manifest=await (await page.request.get(url+'/api/projects/left')).json();
+  assert.deepEqual(manifest.dimensions_mm,[60,12,8]);
+});
+
+test('manual dimensions survive adding and removing parts, and drafts follow the chosen source',async t=>{
+  const {url,page,dir,click}=await workspace(t);
+  await page.goto(url+'/?view=import');
+  const picker=page.locator('input[type=file]');
+  const source=page.getByLabel('Dimension source',{exact:true});
+  await picker.setInputFiles(join(dir,'box.stl'));
+  await page.locator('canvas[role=img]').waitFor();
+  await source.selectOption({label:'Manual'});
+  const x=page.getByLabel('X (mm)');
+  await x.fill('88');
+  await picker.setInputFiles(offsetPart('right.STL',50));
+  await page.locator('.upload-files').getByText('60 × 12 × 8 mm',{exact:true}).waitFor();
+  assert.equal(await x.inputValue(),'88');
+  await page.getByLabel('Description',{exact:true}).fill('Assembly draft');
+  await click('Prepare spec');
+  const spec=page.locator('.publish-instructions details pre');
+  assert.deepEqual(JSON.parse(await spec.textContent()).dimensions_mm,[88,12,8]);
+  await source.selectOption('assembly');
+  assert.equal(await spec.count(),0);
+  assert.equal(await x.inputValue(),'60');
+  await x.fill('73');
+  assert.equal(await source.inputValue(),'manual');
+  await click('Remove box.stl');
+  await page.getByRole('img',{name:/right.STL/}).waitFor();
+  assert.equal(await x.inputValue(),'73');
+  await source.selectOption({label:'right.STL'});
+  assert.equal(await x.inputValue(),'10');
+});
+
+test('an unreadable part cannot silently produce a partial assembly',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  await page.goto(url+'/?view=import');
+  const picker=page.locator('input[type=file]');
+  await picker.setInputFiles([join(dir,'box.stl'),join(dir,'broken.stl'),join(dir,'report.txt')]);
+  await page.locator('.upload-list').getByText('Unavailable',{exact:true}).waitFor();
+  assert.equal(await page.getByLabel('X (mm)').inputValue(),'');
+  assert.equal(await page.locator('canvas[role=img]').count(),0);
+  await page.getByLabel('Dimension source',{exact:true}).selectOption({label:'box.stl'});
+  await page.getByRole('img',{name:/box.stl/}).waitFor();
+  assert.equal(await page.getByLabel('X (mm)').inputValue(),'25');
+  await click('Remove broken.stl');
+  assert.equal(await page.getByRole('button',{name:'Assembly (all parts)'}).count(),0);
+});
+
+test('an assembly above the drawing limit still has measured dimensions',async t=>{
+  const {url,page,dir}=await workspace(t);
+  const count=50000;
+  const mesh=Buffer.alloc(84+50*count);
+  mesh.writeUInt32LE(count,80);
+  for(let i=0;i<count;i++){
+    mesh.writeFloatLE(-10,96+i*50);
+    mesh.writeFloatLE(4,112+i*50);
+    mesh.writeFloatLE(5,128+i*50);
+  }
+  fs.writeFileSync(join(dir,'dense.stl'),mesh);
+  await page.goto(url+'/?view=import');
+  await page.locator('input[type=file]').setInputFiles([join(dir,'dense.stl'),join(dir,'box.stl')]);
+  await page.getByText(/Assembly limit: 50,000 triangles/).waitFor();
+  assert.equal(await page.getByLabel('X (mm)').inputValue(),'35');
+  assert.equal(await page.locator('.upload-list').getByText('10 × 4 × 5 mm').count(),1);
+});
+
+test('Settings identifies the running PrintBench software version',async t=>{
+  const {url,page}=await workspace(t);
+  await page.goto(url+'/?view=settings');
+  await page.getByText(/^PrintBench v\d+\.\d+\.\d+$/).waitFor();
 });

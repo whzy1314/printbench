@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {fileBatch, uploadBody, tagsFrom, suggestedRevision} from '../web/upload.mjs';
+import {assemblyDimensions, fileBatch, uploadBody, tagsFrom, suggestedRevision} from '../web/upload.mjs';
 
 test('file batches normalize spaces and reject collisions, unsafe names, count and size overflow',()=>{
   const file=(name,size=5)=>({name,size});
@@ -31,4 +31,11 @@ test('upload body keeps UTF-8 byte length, order, zero-length files and raw bina
   assert.deepEqual([...bytes.subarray(end)],[0,255,3]);
   assert.throws(()=>uploadBody(spec,files.reverse()));
   assert.throws(()=>uploadBody({...spec,name:'x'.repeat(1024**2)},files.reverse()),/1 MiB/);
+});
+
+test('assembly dimensions use the bounding box of every part in the original coordinate system',()=>{
+  const box={dimensions:[10,4,2],center:[-8,0,5]};
+  const lid={dimensions:[6,2,2],center:[9,0,-2]};
+  assert.deepEqual(assemblyDimensions([box,lid]),[25,4,9]);
+  assert.deepEqual(assemblyDimensions([box,box]),[10,4,2]);
 });

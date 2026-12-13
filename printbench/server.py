@@ -7,6 +7,7 @@ import shutil
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import __version__
 from .common import BenchError, directory, read_bytes
 
 ZIP_WRITE_TIMEOUT = 10
@@ -123,7 +124,7 @@ def make_server(store, port=8765, *, host=None, management_token_file=None, mana
                 parts = path.strip('/').split('/')
                 if parts == ['api','capabilities']:
                     # Loopback probes on hosted instances can read but cannot manage.
-                    result = {'publish': anonymous and (host is None or canonical)}
+                    result = {'version': __version__, 'publish': anonymous and (host is None or canonical)}
                 elif parts == ['api','catalog']:
                     query = urlsplit(self.path).query
                     if re.search(r'%(?![0-9A-Fa-f]{2})', query):

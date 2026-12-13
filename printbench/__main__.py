@@ -5,7 +5,7 @@ import signal
 import sys
 import threading
 
-from . import insights
+from . import __version__, insights
 from .common import BenchError, Parser, directory, read_json
 from .store import Store
 
@@ -43,6 +43,7 @@ def serve_library(store, args):
 def main():
     try:
         parser = Parser(description='PrintBench local JSON CLI (no printer actions)')
+        parser.add_argument('--version', action='version', version=f'PrintBench {__version__}')
         parser.add_argument('--data', type=Path, default=DEFAULT_DATA)
         commands = parser.add_subparsers(dest='command', required=True)
         commands.add_parser('list')

@@ -165,14 +165,16 @@ The comparison highlights changes to declared dimensions, requirements, notes, c
 Choose **New project** in the library or **Import project** in the sidebar. Drop individual files together or select **Choose files** several times. Review the list and remove unwanted files. Spaces in filenames become hyphens. Each upload can contain up to 100 files and 64 MiB combined.
 
 1. Review the suggested name and ID. Enter a description, revision ID and optional comma-separated tags. List any requirements on separate lines.
-2. Check the overall dimensions. The first previewable model supplies a starting size for one part. Select another model and choose **Use these dimensions**, or enter the full project size yourself. STEP, source files and supporting documents upload alongside models. For files without a supported preview, enter dimensions manually.
+2. Check the measured dimensions beside each STL or 3MF. For multiple models, **Assembly (all parts)** uses their combined bounding box in the original coordinates. Adding or removing models recalculates that size. If the parts use independent origins, pick a model under **Dimension source** or enter the overall size manually. Manual edits persist until you choose a different source.
 3. Choose **Publish project** to send the files and open the saved revision. A new project requires an unused ID. For an existing project, open it and choose **Add revision**. Include the complete file set for that revision. The form carries forward the current name, tags and requirements. Earlier revisions stay available and new validation checks start as unknown.
+
+Click a filename to preview a part without changing the project size. Choose **Use these dimensions** to apply the previewed size. The assembly preview is limited to 20 MiB and 50,000 triangles combined. PrintBench can still calculate the overall size if each model can be measured individually. If any model cannot be measured, choose a working model or enter the size manually. STEP files and supporting documents can be included but do not contribute to measurements.
 
 If the project changes while the form is open, review the latest revision before starting again. If the connection fails during publication, check the project history before retrying.
 
 Browser publishing uses the existing same-origin management API. It requires HTTPS or a secure loopback context, [anonymous management](#anonymous-management-for-trusted-private-networks-only) on a trusted network, and a route that allows management requests. The browser never requests a management token. In default, bearer and proof modes choose **Prepare project** and **Prepare spec** to preview files locally and generate a spec for the CLI or agent.
 
-The 3MF viewer handles core meshes, components and build transforms in stored or deflated packages. Required extensions, external geometry, unusually complex documents and model XML larger than 20 MiB may prevent preview. Preview failure does not prevent storing the original file.
+The 3MF viewer handles core meshes, components and build transforms in stored or deflated packages. It also supports Production Extension assemblies such as Bambu Studio exports that store parts in separate `.model` files inside the same package. All parts must use the same units and their model XML must fit within 20 MiB combined. The viewer does not fetch external geometry. Other required extensions or unusually complex documents may prevent preview. You can still store the original file.
 
 ## Inspect or restore an exported project
 
@@ -281,6 +283,23 @@ Edit the Python sources under `printbench/` and example specs under `examples/`.
 
 ```sh
 python3 tools/sync_skill.py --check --zip dist/printbench.zip
+```
+
+## Software releases
+
+[GitHub Releases](https://github.com/whzy1314/printbench/releases) provides source archives, a standalone Agent Skill ZIP, a Helm chart and SHA-256 checksums for each tagged version. Check **Settings** or run `python3 -m printbench --version` to identify your installation. Software versions are independent of the revision IDs and tags in your project library.
+
+For maintainers, update `__version__` in `printbench/__init__.py`, run `python3 tools/sync_skill.py`, match both `version` and `appVersion` in the chart, and write `releases/vX.Y.Z.md`. Commit and push the changes. After CI passes, run the following from a clean checkout of the tested commit with Helm, Python, shasum and the GitHub CLI installed.
+
+```sh
+set -e
+tag=v$(python3 -c 'from printbench import __version__; print(__version__)')
+out=$(mktemp -d)/assets
+tools/package_release.sh "$tag" "$out"
+git tag -a "$tag" -m "PrintBench $tag"
+git push origin "refs/tags/$tag"
+gh release create "$tag" --verify-tag --title "PrintBench $tag" \
+  --notes-file "releases/$tag.md" "$out"/*
 ```
 
 ## Tests

@@ -9,6 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from printbench import __version__
 from printbench.server import STATIC, WEB, make_server
 import test_store
 
@@ -46,10 +47,10 @@ class HTTPTests(unittest.TestCase):
                     self.start(make_server(self.store, 0, **options))
                 status, _, data = self.request('/api/capabilities')
                 self.assertEqual(status, 200)
-                self.assertEqual(json.loads(data), {'publish': options == {'anonymous': True}})
+                self.assertEqual(json.loads(data), {'version': __version__, 'publish': options == {'anonymous': True}})
                 if 'host' in options:
                     status, _, data = self.request('/api/capabilities', headers={'Host': 'bench.example'})
-                    self.assertEqual(json.loads(data), {'publish': True})
+                    self.assertEqual(json.loads(data), {'version': __version__, 'publish': True})
 
     def test_api_and_hash_verified_download(self):
         status,headers,data = self.request('/api/projects')

@@ -541,8 +541,8 @@ test('rejects unsupported 3MF extensions, circular components, triangle limit bo
 
   const cases = [
     [
-      'requiredextensions present',
-      tetraModelXml({ attrs: ' requiredextensions="p" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06"' }),
+      'unknown required extension alongside Production',
+      tetraModelXml({ attrs: ' requiredextensions="p custom" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" xmlns:custom="urn:unknown"' }),
     ],
     [
       'external component p:path',
@@ -647,4 +647,69 @@ test('rejects empty build objects even when another item supplies valid triangle
     const result = await parseInBrowser(buildZip([{name:'3D/3dmodel.model', data}]));
     assert.equal(result.ok, false, geometry);
   }
+});
+
+const PRODUCTION_NS = 'http://schemas.microsoft.com/3dmanufacturing/production/2015/06';
+function assemblyXml(paths, prefix = 'p') {
+  const components = paths.map((path, index) =>
+    `<component ${prefix}:path="${path}" objectid="1" transform="1 0 0 0 1 0 0 0 1 ${index * 30} 0 0"/>`);
+  return `<model xmlns="${CORE_NS}" xmlns:${prefix}="${PRODUCTION_NS}" requiredextensions="${prefix}">
+    <resources><object id="1"><components>${components.join('')}</components></object></resources>
+    <build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 4 5 6"/></build>
+  </model>`;
+}
+
+const partXml = tetraModelXml({attrs:` xmlns:p="${PRODUCTION_NS}" requiredextensions="p"`})
+  .replace(/<build>[\s\S]*<\/build>/, '<build/>');
+
+test('Production assemblies resolve bundled meshes by document and ID, then apply both transforms', async () => {
+  const paths = ['/3D/Objects/a.model','/3D/Objects/b.model','/3D/Objects/a.model'];
+  for (const prefix of ['p', 'prod']) {
+    const result = await parseInBrowser(buildZip([
+      {name:'_rels/.rels', data:relsXml()},
+      {name:'3D/3dmodel.model', data:assemblyXml(paths, prefix), method:8},
+      {name:'3D/Objects/a.model', data:partXml, method:8},
+      {name:'3D/Objects/b.model', data:partXml.replace('z="8"', 'z="22"')},
+    ]));
+    assert.ok(result.ok, result.message);
+    assert.equal(result.mesh.triangles.length, 12);
+    closeTo(result.mesh.dimensions, [80,12,22]);
+    closeTo(result.mesh.center, [44,11,17]);
+    closeTo(result.mesh.triangles[4][0], [34,5,6]);
+  }
+});
+
+test('Production references reject unsafe targets, missing objects, cycles, mixed units and unknown namespaces', async () => {
+  const target = '/3D/Objects/a.model';
+  const root = assemblyXml([target]);
+  const cases = [
+    [assemblyXml(['https://example.com/model.model']), partXml],
+    [assemblyXml(['//example.com/model.model']), partXml],
+    [assemblyXml(['/3D/../3D/Objects/a.model']), partXml],
+    [assemblyXml(['/3D/Objects/missing.model']), partXml],
+    [root, partXml.replace('id="1"', 'id="2"')],
+    [root, assemblyXml(['/3D/3dmodel.model'])],
+    [root.replace(PRODUCTION_NS, 'urn:unknown'), partXml],
+    [root.replace('p:path=', 'bad:path=').replace('<model ', '<model xmlns:bad="urn:unknown" '), partXml],
+    [root, partXml.replace(PRODUCTION_NS, 'urn:unknown')],
+    [root, partXml.replace('<model ', '<model unit="inch" ')],
+  ];
+  for (const [data,part] of cases) {
+    const result = await parseInBrowser(buildZip([
+      {name:'3D/3dmodel.model', data},
+      {name:'3D/Objects/a.model', data:part},
+    ]));
+    assert.equal(result.ok, false, data);
+  }
+});
+
+test('Production model XML shares one decompression limit across the archive', async () => {
+  const padding = ' '.repeat(10 * 1024 * 1024);
+  const result = await parseInBrowser(buildZip([
+    {name:'3D/3dmodel.model', data:assemblyXml(['/3D/a.model','/3D/b.model'])},
+    {name:'3D/a.model', data:partXml + padding, method:8},
+    {name:'3D/b.model', data:partXml + padding, method:8},
+  ]));
+  assert.equal(result.ok, false);
+  assert.match(result.message, /size limit/i);
 });

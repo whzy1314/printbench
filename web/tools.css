@@ -152,3 +152,8 @@
   .upload-drop.has-file button { margin-left: 0; }
   .upload-form :is(input,textarea) { font-size: 16px; }
 }
+.upload-part { display: grid; min-width: 0; gap: 3px; }
+.upload-part small { padding-left: 8px; font-variant-numeric: tabular-nums; }
+.upload-part button { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.upload-assembly { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 14px; }
+.upload-form select { width: 100%; text-overflow: ellipsis; }

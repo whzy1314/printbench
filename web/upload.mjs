@@ -1,6 +1,7 @@
 import {el, link, api, icon, projectURL} from './api.mjs';
 import {page, saved, button, importArchive, publishInstructions} from './tools.mjs';
-import {parseModel, STLViewer} from './viewer.mjs';
+import {assemble, ASSEMBLY_TRIANGLES} from './geometry.mjs';
+import {MAX_PREVIEW_BYTES, parseModel, STLViewer} from './viewer.mjs';
 
 const MiB = 1024 ** 2;
 const validID = value => /^[a-z0-9][a-z0-9-]{0,63}$/.test(value);
@@ -146,73 +147,188 @@ function restoreForm({spec, files}, drop) {
 const isModel = f => /\.(stl|3mf)$/i.test(f.name);
 const displaySize = n => n < 1024 ? n + ' B' : n < MiB ? Math.ceil(n/1024) + ' KiB' : (n/MiB).toFixed(2) + ' MiB';
 
-function filePanel(panel, updateDimensions) {
+const rounded = dims => dims.map(n => Number(n.toPrecision(7)));
+const sizeText = dims => rounded(dims).join(' × ') + ' mm';
+const usable = dims => dims?.every(n => Number.isFinite(n) && n > 0);
+
+// Bounds need only six numbers per file, even when drawing all the triangles
+// together would exceed the preview limits.
+export function assemblyDimensions(parts) {
+  return [0,1,2].map(axis => {
+    const edge = (part, sign) => part.center[axis] + sign * part.dimensions[axis] / 2;
+    return Math.max(...parts.map(part => edge(part, 1))) - Math.min(...parts.map(part => edge(part, -1)));
+  });
+}
+
+function filePanel(panel, source, axes, hint, result) {
   const list = el('div', undefined, 'upload-list');
   const preview = el('div', undefined, 'archive-project');
   const title = el('h2');
-  panel.append(title, list, preview);
-  let viewer, selected, measured, sizeSource, generation = 0;
-  function useSize(force = false) {
-    updateDimensions(measured || [], force);
-    sizeSource = measured && selected;
+  const assembly = button('Assembly (all parts)', 'boxes', () => show('assembly'));
+  const combined = el('small', '', 'muted');
+  const summary = el('div', undefined, 'upload-assembly');
+  summary.append(assembly, combined);
+  panel.append(title, list, summary, preview);
+
+  const records = new Map();
+  let parts = [], selected, pinned, viewer, generation = 0, active = 0;
+  let dimensions, failure;
+  const find = key => parts.find(part => part.file.name === key);
+  const automatic = () => parts.length > 1 ? 'assembly' : parts[0]?.file.name || 'manual';
+
+  function fill() {
+    const key = source.value;
+    const dims = key === 'assembly' ? dimensions : find(key)?.dimensions;
+    if (key !== 'manual' || pinned !== 'manual') {
+      const values = usable(dims) ? rounded(dims) : [];
+      axes.forEach((axis,i) => axis.value = values[i] ?? '');
+    }
+    if (key === 'manual') hint.textContent = 'Enter the overall size in millimetres.';
+    else if (key === 'assembly' && failure) hint.textContent = failure + ' Choose a model or enter the size manually.';
+    else if (find(key)?.error || (dims && !usable(dims))) hint.textContent = 'No usable size. Choose another source or enter dimensions manually.';
+    else if (!dims) hint.textContent = 'Measuring models…';
+    else if (key === 'assembly') hint.textContent = 'Uses all STL and 3MF files in their original positions. Check that the models share an origin.';
+    else hint.textContent = 'Measured from one model. STL coordinates are assumed to be millimetres.';
   }
-  async function show(file, suggest) {
+
+  function choose(key) {
+    // The preview button lives outside the form's disabled fieldset.
+    if (source.matches(':disabled')) return;
+    pinned = source.value = key;
+    result.replaceChildren();
+    fill();
+  }
+  source.onchange = () => {
+    choose(source.value);
+    if (source.value !== 'manual') show(source.value);
+  };
+  for (const axis of axes) axis.oninput = () => choose('manual');
+
+  function updateSizes() {
+    dimensions = failure = null;
+    if (parts.length > 1) {
+      const bad = parts.find(part => part.error);
+      if (bad) failure = 'Cannot measure ' + bad.file.name + '.';
+      else if (parts.every(part => part.dimensions)) {
+        dimensions = assemblyDimensions(parts);
+        if (!usable(dimensions)) failure = 'The assembly has no usable overall size.';
+      }
+      combined.textContent = failure || (dimensions ? sizeText(dimensions) : 'Measuring…');
+    }
+    fill();
+  }
+
+  async function show(key) {
+    selected = key;
     const request = ++generation;
-    selected = file;
     viewer?.destroy();
     viewer = null;
     preview.replaceChildren();
-    for (const item of list.querySelectorAll('button[aria-pressed]'))
-      item.setAttribute('aria-pressed', String(item.value === file?.name));
-    measured = null;
-    if (suggest) useSize();
-    if (!file) {
+    for (const part of parts) part.button.setAttribute('aria-pressed', String(key === part.file.name));
+    const all = key === 'assembly';
+    assembly.setAttribute('aria-pressed', String(all));
+    if (!key) {
       preview.append(el('p', 'Add an STL or 3MF for a 3D preview, or enter dimensions manually.', 'muted'));
       return;
     }
-    preview.append(el('p', 'Opening ' + file.name + '…', 'muted'));
+    const name = all ? 'Assembly (all parts)' : key;
+    const targets = all ? parts : [find(key)];
+    preview.append(el('p', 'Opening ' + name + '…', 'muted'));
     try {
-      const mesh = await parseModel(file.name, file);
-      if (request !== generation) return;
+      if (all && failure) throw Error(failure);
+      if (targets.some(part => part.error)) throw Error(targets.find(part => part.error).error);
+      if (targets.some(part => !part.dimensions)) return;
+      if (all && total(parts.map(p => p.file)) > MAX_PREVIEW_BYTES) throw Error('Assembly limit: 20 MiB.');
+      if (all && parts.reduce((n,p) => n + p.count, 0) > ASSEMBLY_TRIANGLES) throw Error('Assembly limit: 50,000 triangles.');
+      const meshes = [];
+      for (const part of targets) {
+        meshes.push(part.mesh || await parseModel(part.file.name, part.file));
+        if (request !== generation) return;
+      }
+      const mesh = all ? assemble(meshes) : meshes[0];
       const canvas = el('canvas');
       canvas.tabIndex = 0;
       canvas.setAttribute('role','img');
-      canvas.setAttribute('aria-label', file.name + '. Drag or use arrow keys to rotate. Home resets.');
-      const dims = mesh.dimensions.map(n => Number(n.toPrecision(7)));
-      const info = el('p', file.name + ' · ' + dims.join(' × ') + ' mm', 'muted');
-      preview.replaceChildren(canvas, info);
-      if (dims.every(n => n > 0)) {
-        measured = dims;
-        if (suggest || !sizeSource) useSize();
-        preview.append(button('Use these dimensions', null, () => useSize(true)));
-      }
+      canvas.setAttribute('aria-label', name + '. Drag or use arrow keys to rotate. Home resets.');
+      preview.replaceChildren(canvas, el('p', name + ' · ' + sizeText(mesh.dimensions), 'muted'));
+      if (usable(mesh.dimensions)) preview.append(button('Use these dimensions', null, () => choose(key)));
       viewer = new STLViewer([canvas], saved('viewer.v1'));
       viewer.setMesh(canvas, mesh);
     } catch (e) {
       if (request !== generation) return;
-      preview.replaceChildren(el('p', 'Cannot preview ' + file.name + '. ' + e.message +
-        ' You can still include this file and enter dimensions manually.', 'muted'));
+      preview.replaceChildren(el('p', 'Cannot preview ' + name + '. ' + e.message, 'muted'));
     }
   }
+
+  // Limit concurrent reads and keep at most one assembly's worth of meshes.
+  // Removed files cannot update a new selection, even if names are reused.
+  async function measure(part) {
+    part.started = true;
+    active++;
+    try {
+      const mesh = await parseModel(part.file.name, part.file);
+      if (!records.has(part.file)) return;
+      part.dimensions = mesh.dimensions;
+      part.center = mesh.center;
+      part.count = mesh.triangles.length;
+      const cached = parts.reduce((n,p) => n + (p.mesh?.triangles.length || 0), 0);
+      if (cached + part.count <= ASSEMBLY_TRIANGLES) part.mesh = mesh;
+      part.label.textContent = sizeText(mesh.dimensions);
+    } catch (e) {
+      part.error = e.message || 'Unreadable model.';
+      part.label.textContent = 'Unavailable';
+    } finally {
+      active--;
+      pump();
+    }
+    if (!records.has(part.file)) return;
+    updateSizes();
+    if (selected === part.file.name || (selected === 'assembly' && (failure || dimensions))) show(selected);
+  }
+
+  function pump() {
+    while (active < 2) {
+      const next = parts.find(p => !p.started && p.file.name === selected) || parts.find(p => !p.started);
+      if (!next) break;
+      measure(next);
+    }
+  }
+
   return (files, remove) => {
+    for (const file of records.keys()) if (!files.includes(file)) records.delete(file);
     list.replaceChildren();
+    parts = [];
     panel.hidden = !files.length;
     title.textContent = files.length + (files.length === 1 ? ' file' : ' files') + ' · ' + displaySize(total(files));
     for (const file of files) {
       const row = el('div');
-      const name = isModel(file) ? button(file.name, 'box', () => show(file, false)) : el('span', file.name);
       if (isModel(file)) {
-        name.value = file.name;
-        name.setAttribute('aria-pressed', String(file === selected));
-      }
+        if (!records.has(file)) {
+          const pick = button(file.name, 'box', () => show(file.name));
+          records.set(file, {file, button:pick, label:el('small', 'Measuring…', 'muted')});
+        }
+        const part = records.get(file);
+        parts.push(part);
+        const details = el('div', undefined, 'upload-part');
+        details.append(part.button, part.label);
+        row.append(details);
+      } else row.append(el('span', file.name));
       const discard = button('', 'x', () => remove(file));
       discard.setAttribute('aria-label', 'Remove ' + file.name);
-      row.append(name, el('small', displaySize(file.size), 'muted'), discard);
+      row.append(el('small', displaySize(file.size), 'muted'), discard);
       list.append(row);
     }
-    const replaceSize = !files.includes(sizeSource);
-    if (!files.includes(selected)) show(files.find(isModel), replaceSize);
-    else if (replaceSize) useSize();
+
+    summary.hidden = parts.length < 2;
+    source.replaceChildren();
+    if (!summary.hidden) source.add(new Option('Assembly (all parts)', 'assembly'));
+    for (const {file} of parts) source.add(new Option(file.name, file.name));
+    source.add(new Option('Manual', 'manual'));
+    if (pinned !== 'manual' && !find(pinned) && !(pinned === 'assembly' && !summary.hidden)) pinned = null;
+    source.value = pinned || automatic();
+    updateSizes();
+    show(source.value === 'manual' ? (find(selected) ? selected : parts[0]?.file.name) : source.value);
+    pump();
   };
 }
 
@@ -257,22 +373,21 @@ export async function importProject(params, writable) {
     placeholder:project ? 'What changed in this revision?' : 'What is this project for?'});
   const tags = field(fields, 'Tags', project?.tags?.join(', '), {required:false, placeholder:'functional, workshop'});
   const bounds = el('div', undefined, 'upload-bounds');
-  fields.append(el('strong', 'Overall dimensions'), bounds);
+  const source = el('select');
+  source.setAttribute('aria-label','Dimension source');
+  const sourceLabel = el('label', 'Dimension source');
+  sourceLabel.append(source);
+  const hint = el('small', '', 'muted');
+  hint.setAttribute('role','status');
+  fields.append(el('strong', 'Overall dimensions'), sourceLabel, bounds);
   const axes = ['X','Y','Z'].map(axis => field(bounds, axis + ' (mm)', '', {type:'number', step:'any', min:0}));
-  fields.append(el('small','Check the overall size. Preview measurements cover one part and assume STL units are millimetres.', 'muted'));
+  fields.append(hint);
   const requirements = field(fields, 'Requirements', project?.requirements.join('\n'), {
     required:false, multiline:true, rows:2, placeholder:'Optional · one requirement per line'});
   form.append(el('p', writable ? 'Files stay local until you publish. Checks start as unknown.' : 'No files will be uploaded.', 'muted'));
 
-  let files = [], manualSize = false, customID = !!project;
-  const updateDimensions = (dims, force) => {
-    if (manualSize && !force) return;
-    axes.forEach((input,i) => input.value = dims[i] ?? '');
-    manualSize = false;
-    result.replaceChildren();
-  };
-  const draw = filePanel(panel, updateDimensions);
-  for (const axis of axes) axis.oninput = () => { manualSize = true; };
+  let files = [], customID = !!project;
+  const draw = filePanel(panel, source, axes, hint, result);
   id.oninput = () => { customID = !!id.value; };
   name.oninput = () => {
     if (!customID) id.value = name.value.toLowerCase().replace(/[^a-z0-9]+/g,'-').slice(0,64).replace(/^-|-$/g,'');

@@ -17,7 +17,7 @@ function button(label, glyph, onClick, style) {
   return node;
 }
 
-export function settings() {
+export function settings(version) {
   const area = page('Settings', 'Your preferences apply to this browser.');
   function choices(title, description, values, current, save) {
     const group = el('section', undefined, 'panel tool-setting');
@@ -51,6 +51,7 @@ export function settings() {
   const profiles = link('Printer profiles', '/?view=printers', 'button');
   profiles.prepend(icon('printer'));
   area.append(profiles);
+  if (version) area.append(el('p', 'PrintBench v' + version, 'muted'));
 }
 
 function saved(key) {

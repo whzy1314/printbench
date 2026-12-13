@@ -1,6 +1,6 @@
 // Local, dependency-free 3MF preview parser returning the mesh shape used by web/viewer.mjs.
 // Supports simple Core 3MF ZIPs (stored or raw-deflate via DecompressionStream),
-// primary 3D/3dmodel.model, units, build items, components and affine transforms.
+// units, build transforms and Production components stored inside the package.
 const MiB = 1024 ** 2;
 const MAX_PREVIEW_BYTES = 20 * MiB;
 const MAX_MODEL_BYTES = 20 * MiB;
@@ -19,6 +19,7 @@ const MAX_COMPONENT_DEPTH = 32;
 const MAX_TRIANGLES = 50000;
 
 const CORE_NS = 'http://schemas.microsoft.com/3dmanufacturing/core/2015/02';
+const PRODUCTION_NS = 'http://schemas.microsoft.com/3dmanufacturing/production/2015/06';
 const RELS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
 const MODEL_REL = 'http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel';
 const XML_NS = 'http://www.w3.org/XML/1998/namespace';
@@ -446,13 +447,24 @@ function resolveModelPath(relsBytes) {
   return target;
 }
 
-function parseModelXml(modelBytes) {
+function componentPath(attrs) {
+  const paths = attrs.filter(a => a.local === 'path');
+  if (!paths.length) return null;
+  const [{ns, value}] = paths;
+  // Production paths name absolute parts inside this ZIP. Never resolve URLs.
+  check(paths.length === 1 && ns === PRODUCTION_NS && value.startsWith('/') &&
+    /\.model$/i.test(value) && !/[:?#%]/.test(value), 'Unsupported 3MF component path');
+  return validateZipPath(value.slice(1)).toLowerCase();
+}
+
+function parseModelXml(modelBytes, totals) {
   let unitScale = 1, hasResources = false, hasBuild = false;
-  let totalVertices = 0, totalResourceTriangles = 0, skipDepth = 0, currentObject = null;
+  let skipDepth = 0, currentObject = null;
   const objects = new Map(), buildItems = [], path = [];
   const skip = () => { skipDepth = 1; path.pop(); };
 
   parseXml(modelBytes, (el, attrs) => {
+    check(++totals.elements <= MAX_XML_ELEMENTS, '3MF XML element count limit exceeded');
     if (skipDepth > 0) { skipDepth++; return; }
     const parent = path[path.length - 1];
     path.push(el.local);
@@ -461,7 +473,8 @@ function parseModelXml(modelBytes) {
     if (path.length === 1) {
       check(core && el.local === 'model', 'Unsupported or invalid 3MF root model element');
       const req = getAttr(attrs, 'requiredextensions');
-      check(!req || !req.trim(), `Unsupported 3MF required extensions: ${req?.trim()}`);
+      const unsupported = req?.trim().split(/\s+/).filter(prefix => prefix && el.nsMap[prefix] !== PRODUCTION_NS);
+      if (unsupported?.length) throw Error('Unsupported 3MF required extensions: ' + unsupported.join(' '));
       const unit = getAttr(attrs, 'unit');
       if (unit !== undefined) {
         check(unit in UNITS, `Unsupported 3MF unit: ${unit}`);
@@ -478,7 +491,7 @@ function parseModelXml(modelBytes) {
     }
     if (path.length === 3 && parent === 'resources') {
       if (core && el.local === 'object') {
-        check(objects.size < MAX_OBJECTS, '3MF object count limit exceeded');
+        check(++totals.objects <= MAX_OBJECTS, '3MF object count limit exceeded');
         check(!attrs.some(a => a.local === 'slicestackid' || a.local === 'path'), 'Unsupported 3MF object extension attribute');
         const id = parseIntAttr(getAttr(attrs, 'id'), POS_INT_RE, 'object id');
         check(!objects.has(id), `Duplicate 3MF object id: ${id}`);
@@ -509,7 +522,7 @@ function parseModelXml(modelBytes) {
     }
     if (path.length === 6 && parent === 'vertices') {
       check(core && el.local === 'vertex', `Invalid element inside 3MF vertices: ${el.local}`);
-      check(++totalVertices <= MAX_VERTICES, '3MF vertex count limit exceeded');
+      check(++totals.vertices <= MAX_VERTICES, '3MF vertex count limit exceeded');
       currentObject.mesh.vertices.push(
         parseNumber(getAttr(attrs, 'x'), 'vertex x'),
         parseNumber(getAttr(attrs, 'y'), 'vertex y'),
@@ -519,7 +532,7 @@ function parseModelXml(modelBytes) {
     }
     if (path.length === 6 && parent === 'triangles') {
       check(core && el.local === 'triangle', `Invalid element inside 3MF triangles: ${el.local}`);
-      check(++totalResourceTriangles <= MAX_RESOURCE_TRIANGLES, '3MF resource triangle limit exceeded');
+      check(++totals.triangles <= MAX_RESOURCE_TRIANGLES, '3MF resource triangle limit exceeded');
       const v1 = parseIntAttr(getAttr(attrs, 'v1'), INDEX_RE, 'vertex index');
       const v2 = parseIntAttr(getAttr(attrs, 'v2'), INDEX_RE, 'vertex index');
       const v3 = parseIntAttr(getAttr(attrs, 'v3'), INDEX_RE, 'vertex index');
@@ -529,8 +542,8 @@ function parseModelXml(modelBytes) {
     }
     if (path.length === 5 && parent === 'components') {
       check(core && el.local === 'component', `Invalid element inside 3MF components: ${el.local}`);
-      check(!attrs.some(a => a.local === 'path'), 'Unsupported 3MF external component path');
       currentObject.components.push({
+        path: componentPath(attrs),
         objectId: parseIntAttr(getAttr(attrs, 'objectid'), POS_INT_RE, 'component objectid'),
         transform: parseTransform(getAttr(attrs, 'transform')),
       });
@@ -538,7 +551,7 @@ function parseModelXml(modelBytes) {
     }
     if (path.length === 3 && parent === 'build') {
       if (core && el.local === 'item') {
-        check(buildItems.length < MAX_BUILD_ITEMS, '3MF build item count limit exceeded');
+        check(++totals.items <= MAX_BUILD_ITEMS, '3MF build item count limit exceeded');
         check(!attrs.some(a => a.local === 'path'), 'Unsupported 3MF external build item path');
         buildItems.push({
           objectId: parseIntAttr(getAttr(attrs, 'objectid'), POS_INT_RE, 'build item objectid'),
@@ -565,7 +578,8 @@ function parseModelXml(modelBytes) {
   return { unitScale, objects, buildItems };
 }
 
-function buildGeometry({ unitScale, objects, buildItems }) {
+function buildGeometry(primary, models) {
+  const {unitScale, buildItems} = primary;
   const triangles = [];
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   const visiting = new Set();
@@ -585,19 +599,22 @@ function buildGeometry({ unitScale, objects, buildItems }) {
     return p;
   }
 
-  function emitObject(objectId, matrix, depth) {
+  function emitObject(model, objectId, matrix, depth) {
     check(depth <= MAX_COMPONENT_DEPTH, '3MF component nesting limit exceeded');
-    const obj = objects.get(objectId);
+    const obj = model.objects.get(objectId);
     check(obj, `Missing 3MF object id: ${objectId}`);
     check(obj.type === 'model' || obj.type === 'surface', `Unsupported 3MF object type: ${obj.type}`);
-    check(!visiting.has(objectId), 'Circular 3MF component reference');
-    visiting.add(objectId);
+    check(!visiting.has(obj), 'Circular 3MF component reference');
+    visiting.add(obj);
     try {
       // Every expanded branch must eventually emit a triangle. Otherwise
       // repeated empty components can evade the overall triangle budget.
       if (obj.components) {
         check(obj.components.length, 'Empty 3MF component list');
-        for (const comp of obj.components) emitObject(comp.objectId, multiplyMatrix(comp.transform, matrix), depth + 1);
+        for (const comp of obj.components) {
+          const source = comp.path ? models.get(comp.path) : model;
+          emitObject(source, comp.objectId, multiplyMatrix(comp.transform, matrix), depth + 1);
+        }
       } else if (obj.mesh) {
         check(obj.mesh.triangles.length, 'Empty 3MF mesh');
         const det = determinant3x3(matrix);
@@ -614,11 +631,11 @@ function buildGeometry({ unitScale, objects, buildItems }) {
         throw Error('3MF object contains neither mesh nor components');
       }
     } finally {
-      visiting.delete(objectId);
+      visiting.delete(obj);
     }
   }
 
-  for (const item of buildItems) emitObject(item.objectId, item.transform, 0);
+  for (const item of buildItems) emitObject(primary, item.objectId, item.transform, 0);
   check(triangles.length, '3MF contains no build geometry');
   const dimensions = max.map((v, a) => v - min[a]);
   const span = Math.hypot(...dimensions);
@@ -636,8 +653,28 @@ export async function parse3MF(file) {
   const find = path => entries.get(path.toLowerCase());
   const rels = find('_rels/.rels');
   const modelPath = rels ? resolveModelPath(await extractEntry(file, rels, cdOffset, MAX_RELS_BYTES)) : '3D/3dmodel.model';
-  const modelEntry = find(modelPath);
-  check(modelEntry, `Missing 3MF model file: ${modelPath}`);
-  const modelBytes = await extractEntry(file, modelEntry, cdOffset, MAX_MODEL_BYTES);
-  return buildGeometry(parseModelXml(modelBytes));
+  // Each model has its own object IDs. Read referenced parts once, sharing
+  // the same resource limits, and use only the primary model's build items.
+  const models = new Map();
+  const totals = {objects:0, items:0, vertices:0, triangles:0, elements:0};
+  let remaining = MAX_MODEL_BYTES;
+  const pending = new Set([modelPath.toLowerCase()]);
+  for (const path of pending) {
+    const entry = find(path);
+    check(entry, `Missing 3MF model file: ${path}`);
+    const bytes = await extractEntry(file, entry, cdOffset, remaining);
+    remaining -= bytes.byteLength;
+    const model = parseModelXml(bytes, totals);
+    models.set(path, model);
+    for (const obj of model.objects.values()) {
+      for (const component of obj.components || []) {
+        if (component.path) pending.add(component.path);
+      }
+    }
+  }
+  const primary = models.get(modelPath.toLowerCase());
+  for (const model of models.values()) {
+    check(model.unitScale === primary.unitScale, 'Unsupported mixed 3MF model units');
+  }
+  return buildGeometry(primary, models);
 }

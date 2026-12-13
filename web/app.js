@@ -68,9 +68,8 @@ for(const {key,name,glyph,url} of pages){
   nav.append(item);
 }
 const local=el('div',undefined,'workspace-info');
-const publishing = isSecureContext
-  ? api('/api/capabilities',{redirect:'error',signal:AbortSignal.timeout(5000)}).then(c => c.publish === true).catch(() => false)
-  : Promise.resolve(false);
+const capabilities = api('/api/capabilities',{redirect:'error',signal:AbortSignal.timeout(5000)}).catch(() => null);
+const publishing = capabilities.then(c => isSecureContext && c?.publish === true);
 publishing.then(enabled => {
   local.append(icon('hard-drive'),el('span',enabled?'Publishing enabled':'Read-only library'));
   local.title=enabled?'Publish projects and revisions here.':'Browser publishing is disabled.';
@@ -157,7 +156,8 @@ try {
     await importProject(params,await publishing);
   }else if(['printers','settings'].includes(view)){
     const {printers,settings}=await import('./tools.mjs');
-    await ({printers,settings})[view]();
+    if(view==='settings') settings((await capabilities)?.version);
+    else printers();
   }else{
     const {library}=await import('./library.mjs');
     await library(params,await publishing);
