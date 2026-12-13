@@ -1,4 +1,3 @@
-import argparse
 import json
 import os
 from pathlib import Path
@@ -7,14 +6,10 @@ import sys
 import threading
 
 from . import insights
-from .store import BenchError, Store, directory, read_json
+from .common import BenchError, Parser, directory, read_json
+from .store import Store
 
 DEFAULT_DATA = Path.home() / '3d-projects/printbench-data'
-
-
-class Parser(argparse.ArgumentParser):
-    def error(self, message):
-        raise BenchError(message)
 
 
 def serve_library(store, args):

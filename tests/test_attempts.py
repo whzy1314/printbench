@@ -91,7 +91,10 @@ class AttemptTests(unittest.TestCase):
                 self.store.attempts('tray', revision)
         with self.assertRaises(FileNotFoundError):
             self.store.record_attempt('missing', 'r1', self.spec)
-        with patch('printbench.attempts.MAX_FILE', 12), self.assertRaises(BenchError):
+        # Exercise both the remaining read budget and the independent store guard.
+        with patch('printbench.common.MAX_FILE', 12), self.assertRaisesRegex(BenchError, 'size limit'):
+            self.record(attachments=['print.jpg', 'profile.ini'])
+        with patch('printbench.attempts.MAX_FILE', 12), self.assertRaisesRegex(BenchError, '64 MiB total'):
             self.record(attachments=['print.jpg', 'profile.ini'])
         self.assertEqual(self.store.state('tray'), before)
         self.assertFalse((self.project / 'attempts').exists())

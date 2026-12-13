@@ -1,0 +1,9 @@
+{
+  "id": "fit-01",
+  "printer": "Example printer",
+  "material": "PETG",
+  "layer_height_mm": 0.2,
+  "infill_percent": 15,
+  "result": "failed",
+  "feedback": "Synthetic example. The lid fits but the mounting holes are too tight."
+}

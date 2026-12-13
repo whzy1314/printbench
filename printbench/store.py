@@ -5,109 +5,23 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
-import stat
-import sys
 import uuid
 
-ID = re.compile(r'[a-z0-9][a-z0-9-]{0,63}\Z')
-FILENAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,119}\Z')
-MAX_FILE = 64 * 1024 * 1024
+from .common import (BenchError, MAX_FILE, MAX_JSON, VERSION, child_directory, decode_json,
+                     directory, filename, identifier, local_content, read_bytes, read_json,
+                     validate_file_entry, validate_spec, write_bytes)
+
 MAX_TOTAL = 256 * 1024 * 1024
-MAX_JSON = 1024 * 1024
-VERSION = re.compile(r'[a-f0-9]{32}')
-
-
-class BenchError(ValueError):
-    pass
 
 
 class StateChanged(BenchError):
     pass
 
 
-def identifier(value):
-    if not isinstance(value, str) or not ID.fullmatch(value):
-        raise BenchError('IDs must be 1–64 lowercase letters, digits or hyphens')
-    return value
-
-
-def filename(value):
-    if not isinstance(value, str) or not FILENAME.fullmatch(value):
-        raise BenchError('Artifact names must be safe basenames (1–120 characters)')
-    return value
-
-
-@contextmanager
-def directory(path, create=False):
-    """Walk with no-follow dirfds, including every ancestor of absolute paths."""
-    path = Path(os.path.abspath(path))
-    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for part in path.parts[1:]:
-            if create:
-                try:
-                    os.mkdir(part, mode=0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        yield fd
-    finally:
-        os.close(fd)
-
-
-@contextmanager
-def child_directory(fd, name, create=False):
-    if create:
-        try:
-            os.mkdir(name, mode=0o700, dir_fd=fd)
-        except FileExistsError:
-            pass
-    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-    try:
-        yield child
-    finally:
-        os.close(child)
-
-
-def read_bytes(fd, name, limit=MAX_FILE):
-    handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-    with os.fdopen(handle, 'rb') as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-            raise BenchError('Expected a regular file within size limit')
-        data = stream.read(limit + 1)
-        if len(data) > limit:
-            raise BenchError('File exceeds size limit')
-        return data
-
-
-def decode_json(data):
-    try:
-        return json.loads(data)
-    except (UnicodeError, json.JSONDecodeError) as exc:
-        raise BenchError('Invalid JSON manifest') from exc
-
-
-def read_json(fd, name):
-    return decode_json(read_bytes(fd, name, MAX_JSON))
-
-
 def state_tag(data):
     # The committed bytes include project identity, full state and (on writes) a fresh nonce.
     return hashlib.sha256(data).hexdigest()[:32]
-
-
-def write_bytes(fd, name, data):
-    handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o600, dir_fd=fd)
-    with os.fdopen(handle, 'wb') as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
 
 
 def encoded(value, *, compact=False):
@@ -129,68 +43,6 @@ def replace_index(pfd, data):
         except FileNotFoundError:
             pass
     os.fsync(pfd)
-
-
-def validate_spec(spec):
-    if not isinstance(spec, dict):
-        raise BenchError('Specification must be an object')
-    allowed = {'id','revision','name','requirements','dimensions_mm','notes','status',
-               'status_evidence','artifacts','thumbnail','tags'}
-    if set(spec) - allowed:
-        raise BenchError('Unknown specification fields')
-    identifier(spec.get('id'))
-    identifier(spec.get('revision'))
-    for key in ['name','notes']:
-        if not isinstance(spec.get(key), str) or not spec[key].strip() or len(spec[key]) > 10000:
-            raise BenchError(f'{key} must be nonempty text (max 10000 characters)')
-    tags = spec.get('tags', [])
-    if not isinstance(tags, list) or len(tags) > 24:
-        raise BenchError('Expected up to 24 tags')
-    for tag in tags:
-        identifier(tag)
-    if len(set(tags)) != len(tags):
-        raise BenchError('Duplicate tag')
-    req = spec.get('requirements')
-    if not isinstance(req, list) or not req or len(req) > 100 or any(
-            not isinstance(v, str) or not v.strip() or len(v) > 10000 for v in req):
-        raise BenchError('requirements must be a nonempty list of text')
-    dims = spec.get('dimensions_mm')
-    if not isinstance(dims, list) or len(dims) != 3 or any(
-            type(v) not in (int,float) or not 0 < v <= sys.float_info.max for v in dims):
-        raise BenchError('dimensions_mm must contain three positive finite float-range numbers')
-    names = spec.get('artifacts')
-    if not isinstance(names, list) or not names or len(names) > 100:
-        raise BenchError('artifacts must contain 1–100 basenames')
-    for name in names:
-        filename(name)
-        if name == 'manifest.json':
-            raise BenchError('manifest.json is reserved')
-    if len(set(names)) != len(names):
-        raise BenchError('Duplicate artifact name')
-    if spec.get('thumbnail') is not None and (
-            spec['thumbnail'] not in names or Path(spec['thumbnail']).suffix.lower() not in {'.png','.jpg','.jpeg'}):
-        raise BenchError('thumbnail must name a supplied PNG or JPEG')
-    statuses = spec.get('status', {})
-    if not isinstance(statuses, dict) or set(statuses) - {'mesh','slicer','physical'} or any(
-            v not in ('unknown','passed','failed','not-tested') for v in statuses.values()):
-        raise BenchError('Invalid independent mesh/slicer/physical status')
-    evidence = spec.get('status_evidence', {})
-    if not isinstance(evidence, dict) or set(evidence) - {'mesh','slicer','physical'} or any(
-            v not in names for v in evidence.values()):
-        raise BenchError('Status evidence must reference supplied artifacts')
-    for key, value in statuses.items():
-        if value in ('passed','failed') and key not in evidence:
-            raise BenchError(f'{key} status requires a supplied evidence artifact')
-
-
-def validate_file_entry(entry):
-    if not isinstance(entry, dict):
-        raise BenchError('Invalid artifact entry')
-    filename(entry.get('name'))
-    if not isinstance(entry.get('sha256'), str) or not re.fullmatch('[a-f0-9]{64}', entry['sha256']):
-        raise BenchError('Invalid artifact hash')
-    if type(entry.get('bytes')) is not int or not 0 <= entry['bytes'] <= MAX_FILE:
-        raise BenchError('Invalid artifact size')
 
 
 def verified_file(fd, entries, name):
@@ -377,7 +229,6 @@ class Store:
         return read_entry(self, project, revision, attempt, name)
 
     def record_attempt(self, project, revision, spec, source=None):
-        from .attempts import local_content
         return self._record_attempt(project, revision, spec, local_content(spec, source))
 
     def _record_attempt(self, project, revision, spec, content, *, expected=None):

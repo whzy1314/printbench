@@ -1,5 +1,5 @@
 """Read-only JSON reports for people and agents, shared by both CLIs."""
-from .store import BenchError, identifier, validate_file_entry, validate_spec
+from .common import BenchError, identifier, validate_file_entry, validate_spec
 
 CHECKS = ('mesh', 'slicer', 'physical')
 COMMANDS = ('diff', 'tasks', 'brief')
@@ -150,7 +150,9 @@ def brief(reader, manifest):
         steps.append('Collect evidence for outstanding checks: ' + ', '.join(outstanding) + '.')
     return {'project': project, 'revision': revision, 'design': design(manifest),
             'model_files': [f for f in files.values() if f['name'].lower().endswith('.stl')],
-            'status': manifest['status'], 'evidence': manifest['status_evidence'], 'latest_attempt': latest,
+            'status': manifest['status'], 'evidence': manifest['status_evidence'],
+            'evidence_files': {key: files[name] for key, name in manifest['status_evidence'].items()},
+            'latest_attempt': latest,
             'failed_attempts': failed, 'latest_pass': latest_pass, 'unavailable_attempts': unavailable,
             'pending_checks': outstanding,
             'next_steps': steps}

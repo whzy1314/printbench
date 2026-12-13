@@ -66,6 +66,9 @@ class InsightTests(unittest.TestCase):
     def test_brief_includes_failures_across_pages_and_flags_unreadable_reports(self):
         result = self.cli('brief', 'box', '--revision', 'r1')
         self.assertIsNone(result['latest_attempt'])
+        self.assertEqual(result['evidence'], {'mesh': 'proof.txt'})
+        proof = self.first['artifacts'][1]
+        self.assertEqual(result['evidence_files'], {'mesh': {k: proof[k] for k in ('name', 'bytes', 'sha256')}})
         self.assertEqual(result['failed_attempts'], [])
         failed = self.report('first', attachments=['proof.txt'])
         for n in range(20):

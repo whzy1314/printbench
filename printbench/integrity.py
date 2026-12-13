@@ -7,8 +7,9 @@ import os
 import stat
 
 from .attempts import read_attempt
-from .store import (BenchError, MAX_FILE, MAX_JSON, MAX_TOTAL, child_directory, decode_json,
-                    directory, identifier, read_bytes, validate_file_entry, validate_spec)
+from .common import (BenchError, MAX_FILE, MAX_JSON, child_directory, decode_json,
+                     directory, identifier, read_bytes, validate_file_entry, validate_spec)
+from .store import MAX_TOTAL
 
 
 def revision_manifest(fd, project, revision):

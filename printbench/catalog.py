@@ -5,7 +5,7 @@ import os
 
 from .attempts import read_attempt
 from .integrity import revision_manifest
-from .store import BenchError, child_directory, directory, identifier
+from .common import BenchError, child_directory, directory, identifier
 
 
 def modified(fd):

@@ -2,56 +2,11 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
-import sys
 import uuid
 
-from .store import (BenchError, MAX_FILE, StateChanged, child_directory, directory, encoded,
-                    filename, identifier, install_record, read_bytes, read_json, state_tag,
-                    validate_file_entry, verified_file)
-
-
-def validate_attempt(spec):
-    fields = {'id', 'printer', 'material', 'result', 'feedback', 'layer_height_mm',
-              'infill_percent', 'attachments'}
-    if not isinstance(spec, dict) or set(spec) - fields:
-        raise BenchError('Expected an attempt object with known fields')
-    identifier(spec.get('id'))
-    for key, limit in [('printer', 256), ('material', 256), ('feedback', 10000)]:
-        value = spec.get(key)
-        if not isinstance(value, str) or not value.strip() or len(value) > limit:
-            raise BenchError(f'{key} must be nonempty text (max {limit} characters)')
-    if spec.get('result') not in ('passed', 'failed'):
-        raise BenchError('Attempt result must be passed or failed')
-    if 'layer_height_mm' in spec:
-        height = spec['layer_height_mm']
-        if type(height) not in (int, float) or not 0 < height <= sys.float_info.max:
-            raise BenchError('layer_height_mm must be a positive finite number')
-    if 'infill_percent' in spec:
-        infill = spec['infill_percent']
-        if type(infill) not in (int, float) or not 0 <= infill <= 100:
-            raise BenchError('infill_percent must be between 0 and 100')
-    names = spec.get('attachments', [])
-    if not isinstance(names, list) or len(names) > 100:
-        raise BenchError('Expected up to 100 attachment filenames')
-    for name in names:
-        if filename(name) == 'manifest.json':
-            raise BenchError('manifest.json is reserved')
-    if len(set(names)) != len(names):
-        raise BenchError('Duplicate attachment name')
-
-
-def local_content(spec, source):
-    validate_attempt(spec)
-    content = {}
-    if spec.get('attachments'):
-        if source is None:
-            raise BenchError('Attachments require --source')
-        remaining = MAX_FILE
-        with directory(source) as sfd:
-            for name in spec['attachments']:
-                content[name] = read_bytes(sfd, name, remaining)
-                remaining -= len(content[name])
-    return content
+from .common import (BenchError, MAX_FILE, child_directory, directory, identifier, read_json,
+                     validate_attempt, validate_file_entry)
+from .store import StateChanged, encoded, install_record, state_tag, verified_file
 
 
 def record(store, project, revision, spec, content, expected):

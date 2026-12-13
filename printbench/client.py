@@ -9,11 +9,9 @@ import sys
 from urllib.parse import urlsplit
 
 from . import insights
-from .__main__ import Parser
-from .attempts import local_content
-from .management import MAX_ARTIFACT_BYTES, PREFIX, read_token
-from .store import (BenchError, MAX_FILE, MAX_JSON, VERSION, directory, filename,
-                    identifier, read_bytes, read_json, validate_spec, write_bytes)
+from .common import (BenchError, MAX_FILE, MAX_JSON, VERSION, Parser, directory, filename,
+                     identifier, local_content, read_bytes, read_json, validate_spec, write_bytes)
+from .protocol import MAX_ARTIFACT_BYTES, PREFIX, read_token
 
 READ_PREFIX = '/api/projects'
 

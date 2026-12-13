@@ -1,6 +1,6 @@
 # PrintBench
 
-PrintBench is a local library for 3D projects: immutable revisions, recorded check evidence, linked multi-part STL previews, revision comparison, physical print history, and hash-verified downloads. It does not generate models, run slicers, or control printers. This checkout includes source, tests, a synthetic example, and an optional Hermes skill, not a populated library or a Hermes plugin.
+PrintBench is a local library for 3D projects: immutable revisions, recorded check evidence, linked multi-part STL previews, revision comparison, physical print history, and hash-verified downloads. It does not generate models, run slicers, or control printers. This checkout includes source, tests, a synthetic example and the optional [PrintBench Agent Skill](#printbench-agent-skill). You supply the project library.
 
 ## Run locally
 
@@ -192,7 +192,7 @@ python3 -m printbench --data "$library" brief "$project" --revision r2
 python3 -m printbench --data "$library" verify
 ```
 
-The first three also work with `python3 -m printbench.client --url "$read_origin"` and return JSON for Hermes. `tasks` and **Needs testing** flag any check that has not passed. For physical triage, the latest print report takes precedence over the published check when present. An unreadable latest report needs investigation. `diff` compares declared fields, check results, evidence and file hashes. `brief` collects requirements, failed reports, the latest pass, unavailable IDs and follow-up checks. Review the observations before attributing a failure to the design.
+The first three also work with `python3 -m printbench.client --url "$read_origin"` and return JSON for scripts and agents. `tasks` and **Needs testing** flag any check that has not passed. For physical triage, the latest print report takes precedence over the published check when present. An unreadable latest report needs investigation. `diff` compares declared fields, check results, evidence and file hashes. `brief` collects requirements, failed reports, the latest pass, unavailable IDs and follow-up checks. Its `evidence_files` field includes each published check’s evidence filename, byte count and SHA-256. Review the observations before attributing a failure to the design.
 
 Run local `verify` on an idle library or restored copy. It takes a shared lock, checks every indexed revision and report including archives, hashes the files and flags unexpected entries. It never repairs or deletes anything. The command reports JSON on stdout and exits nonzero on issues, including a missing or busy library. New writers wait while verification holds the lock. Verification checks consistency with the stored manifests, so keep a separate trusted backup.
 
@@ -215,9 +215,49 @@ python3 -m printbench --data "$restore_dir/library" get YOUR_PROJECT --revision 
 
 Set `restore_dir` to an unused absolute path first. Compare the restored project/revision list and verify important downloads against their manifest hashes; `list` alone does not verify artifact bytes. Stop and inspect if copying or verification fails. Revisions are immutable through PrintBench, not protected from OS-level edits. Unindexed remnants after a crash are not published; do not remove them without inspecting and backing up the library.
 
-## Optional Hermes skill
+## PrintBench Agent Skill
 
-The standalone app does not need Hermes. For the [bundled skill](skills/printbench/SKILL.md), use Hermes in the **intended profile**. Check for an existing `printbench` skill (including disabled skills) with `hermes -p YOUR_PROFILE skills list`; do not overwrite it without separately reviewed authorization. Use the intended profile's native skill tools and verify readback with `skill_view(name="printbench")`; do not bypass profile controls. Supply the reviewed checkout, approved HTTPS origin and management mode separately; a protected credential path is needed only for bearer mode. Skill installation does not enable writes, start a server or create a library.
+The [PrintBench Agent Skill](skills/printbench/SKILL.md) follows the [Agent Skills format](https://agentskills.io/specification). Its folder contains a standard-library HTTPS client and example project and print report files. Once installed, it needs Python 3.11+ on Linux or macOS, permission to run shell commands and access to an approved PrintBench HTTPS origin. No repository checkout, package installation or agent-specific plugin is required at runtime.
+
+### Install
+
+Use the complete `printbench/` folder from the skill ZIP or copy `skills/printbench/` from a reviewed checkout. Keep `SKILL.md`, `scripts/` and `assets/` together. Review the scripts and check for any existing or disabled skill of the same name before installing. Avoid overwriting an existing copy without approval.
+
+| Agent | Installation and discovery |
+| --- | --- |
+| [Codex](https://developers.openai.com/codex/skills/) | Copy the folder to `~/.agents/skills/printbench/` for personal use or `.agents/skills/printbench/` in a project. Open a fresh session and invoke `$printbench`. |
+| [Claude Code](https://code.claude.com/docs/en/skills) | Use `~/.claude/skills/printbench/` or the project's `.claude/skills/printbench/`. Invoke `/printbench`. |
+| [Hermes](https://hermesagent.com/docs/user-guide/features/skills) | Check `hermes -p YOUR_PROFILE skills list` first. Use the intended profile's skill installation tools. For a local skill in the default profile, the usual folder is `~/.hermes/skills/printbench/`. Verify with `skill_view(name="printbench")` in that profile. |
+| Other compatible agents | Import the complete folder into the host's skills directory and confirm it exposes the linked scripts and assets to the execution environment. |
+
+For example, from the checkout root, this installs a personal copy for Codex and refuses to merge into an existing directory. Change `destination` to the appropriate path above for another agent. From an extracted ZIP, use `./printbench` as the source.
+
+```sh
+destination="$HOME/.agents/skills/printbench"
+python3 -I -c 'import shutil, sys; shutil.copytree(sys.argv[1], sys.argv[2], ignore=shutil.ignore_patterns("__pycache__"))' skills/printbench "$destination"
+```
+
+For a published version that includes the complete bundle, Hermes can also install the GitHub directory with `hermes -p YOUR_PROFILE skills install whzy1314/printbench/skills/printbench`. Review the installer prompts and verify the installed version. Follow the profile's controls for updates.
+
+### Verify and use
+
+From any directory, set `skill` to the installed folder. Run the help check offline, then supply the approved origin for a read-only request.
+
+```sh
+skill="$HOME/.agents/skills/printbench"
+python3 -I -S -B "$skill/scripts" --help
+python3 -I -S -B "$skill/scripts" --url "$read_origin" tasks
+```
+
+Try asking the agent to list unfinished checks or summarize the failed prints for a specific revision. Installation grants no write access. Management operations require explicit authorization, a confirmed management origin and the configured access mode. For bearer access, give the agent the protected file path only. See [management setup](#optional-private-management-api).
+
+### Maintain the bundle
+
+Edit the Python sources under `printbench/` and example specs under `examples/`. Run `python3 tools/sync_skill.py` to refresh the checked-in copies. The test suite checks for drift and runs the isolated client against a disposable HTTPS server. To create a portable ZIP with a single top-level `printbench/` directory, use a new output path.
+
+```sh
+python3 tools/sync_skill.py --check --zip dist/printbench.zip
+```
 
 ## Tests
 

@@ -19,7 +19,7 @@ from printbench.store import Store
 
 
 @unittest.skipUnless(shutil.which('openssl'), 'openssl required for an isolated TLS fixture')
-class ClientTests(unittest.TestCase):
+class TLSFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -44,6 +44,8 @@ class ClientTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f'https://localhost:{server.server_port}'
 
+
+class ClientTests(TLSFixture):
     def client(self, url, *args, auth=True, trust=True):
         return subprocess.run([sys.executable, '-m', 'printbench.client', '--url', url,
                                *(['--token-file', str(self.token)] if auth else []),

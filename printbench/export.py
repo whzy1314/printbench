@@ -4,7 +4,7 @@ from tempfile import TemporaryFile
 from zipfile import ZipFile, ZipInfo
 
 from .integrity import check_file, revision_manifest
-from .store import BenchError, child_directory, directory, identifier
+from .common import BenchError, child_directory, directory, identifier
 
 
 @contextmanager

@@ -21,7 +21,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from printbench import management
+from printbench import management, protocol
 from printbench.server import Handler, make_server
 from printbench.store import Store
 from test_store import snapshot
@@ -286,8 +286,8 @@ class ProofTests(unittest.TestCase):
                     and json.loads(fresh) == {'receipt': receipts[0], 'verdict': 'retired'})
 
         rotate(self.old, 1)
-        opener = management.protected_file
-        with patch.object(management, 'protected_file', protected), patch.object(management, 'time', clock), \
+        opener = protocol.protected_file
+        with patch.object(protocol, 'protected_file', protected), patch.object(management, 'time', clock), \
                 redirect_stderr(logs), make_server(self.store, 0, management_proof_file=self.sentinel) as server:
             thread = threading.Thread(target=server.serve_forever)
             thread.start()

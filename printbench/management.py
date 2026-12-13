@@ -1,5 +1,4 @@
 """Bounded management protocol, separate from browser routes."""
-from contextlib import contextmanager
 import hmac
 from http.server import HTTPServer
 from io import BufferedIOBase
@@ -8,69 +7,24 @@ import os
 from pathlib import Path
 import re
 import secrets
-import stat
 import sys
 import threading
 import time
 from typing import cast
 import unicodedata
 
-from .attempts import validate_attempt
+from .common import BenchError, MAX_FILE, MAX_JSON, VERSION, validate_attempt, validate_spec
+from .protocol import MANAGEMENT_ROOT, MAX_ARTIFACT_BYTES, PREFIX, read_token
 from .server import Handler
-from .store import (BenchError, MAX_FILE, MAX_JSON, VERSION, StateChanged,
-                    child_directory, directory, validate_spec)
+from .store import StateChanged
 
-MANAGEMENT_ROOT = '/manage/v1/'
-PREFIX = MANAGEMENT_ROOT + 'projects/'
 ID_SEGMENT = r'[a-z0-9][a-z0-9-]{0,63}'
 ROUTE = re.compile(PREFIX + rf'({ID_SEGMENT})(?:/(state|archive|restore)|/revisions/({ID_SEGMENT})/attempts)?')
-TOKEN = re.compile(rb'[a-f0-9]{64}\n?')
 PROOF_HEADER_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n]*\r\n")
-MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 MAX_BODY = 4 + MAX_JSON + MAX_ARTIFACT_BYTES
 SOCKET_TIMEOUT = 10
 SHUTDOWN_WINDOW = 600
 RETIRED_PROOF_SECONDS = 300
-
-
-@contextmanager
-def protected_file(path, *, projection=False):
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-
-    @contextmanager
-    def checked(fd, name):
-        with os.fdopen(os.open(name, flags, dir_fd=fd), 'rb') as stream:
-            info = os.fstat(stream.fileno())
-            mode = stat.S_IMODE(info.st_mode)
-            own = info.st_uid == os.geteuid() and mode in (0o400, 0o600)
-            kube = projection and info.st_uid == 0 and info.st_gid == os.getegid() and mode == 0o440
-            if not stat.S_ISREG(info.st_mode) or not (own or kube):
-                raise OSError('Expected a protected regular file')
-            yield stream
-
-    with directory(path.parent) as parent:
-        name = path.name
-        # Native Secret volumes use <key> -> ..data/<key>, not a subPath mount.
-        if projection and stat.S_ISLNK(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
-            if os.readlink(name, dir_fd=parent) != f'..data/{name}':
-                raise OSError('Invalid credential projection')
-            version = os.readlink('..data', dir_fd=parent)
-            if not re.fullmatch(r'\.\.[0-9][0-9_.-]{1,100}', version):
-                raise OSError('Invalid credential projection')
-            with child_directory(parent, version) as projected:
-                with checked(projected, name) as stream:
-                    yield stream
-        else:
-            with checked(parent, name) as stream:
-                yield stream
-
-
-def read_token(path, *, projection=False):
-    with protected_file(path, projection=projection) as stream:
-        token = stream.read(66)
-    if not TOKEN.fullmatch(token):
-        raise OSError('Invalid credential format')
-    return token.rstrip(b'\n').decode('ascii')
 
 
 class RequestError(ValueError):

@@ -7,7 +7,7 @@ import shutil
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .store import BenchError, directory, read_bytes
+from .common import BenchError, directory, read_bytes
 
 ZIP_WRITE_TIMEOUT = 10
 WEB = Path(__file__).resolve().parent.parent / 'web'
