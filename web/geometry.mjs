@@ -5,14 +5,25 @@ export const ASSEMBLY_TRIANGLES = 50000;
 export const MAX_PREVIEW_BYTES = 50 * 1024 ** 2;
 export const MAX_UPLOAD_BYTES = 64 * 1024 ** 2;
 
+export function checkModelSize(size, upload) {
+  if (size > (upload ? MAX_UPLOAD_BYTES : MAX_PREVIEW_BYTES))
+    throw Error(upload ? 'Upload limit: 64 MiB' : 'Preview limit: 50 MiB');
+}
+
 // Measure every transformed vertex. Keep small meshes intact, then progressively
 // cluster nearby vertices for drawing only. A cell uses its first real vertex.
 export function meshBuilder(measureOnly = false) {
   const min = [Infinity,Infinity,Infinity], max = [-Infinity,-Infinity,-Infinity];
   let triangles = [], count = 0, step = 0;
   const cells = new Map(), faces = new Set();
+  function cell(x) {
+    const index = Math.round(x / step);
+    // A later part can be much larger than the one that set the grid.
+    // Keep its coordinates distinct if the cell index loses precision.
+    return Number.isSafeInteger(index) ? index : '@' + x;
+  }
   function cluster(triangle) {
-    const keys = triangle.map(p => p.map(x => Math.round(x / step)).join(','));
+    const keys = triangle.map(p => p.map(cell).join(','));
     const [a,b,c] = keys;
     if (a === b || b === c || c === a) return;
     const face = keys.join('/');
@@ -35,7 +46,12 @@ export function meshBuilder(measureOnly = false) {
     else triangles.push(triangle);
     while (triangles.length > ASSEMBLY_TRIANGLES) {
       const span = Math.max(...max.map((x,i) => x-min[i]));
-      step = Math.max(step*2, span/1024, Number.MIN_VALUE);
+      if (!span) {
+        // All faces so far occupy one point. Defer choosing a grid.
+        triangles = [];
+        return;
+      }
+      step = Math.max(step*2, span/1024 || span);
       const prior = triangles;
       triangles = [];
       cells.clear();
@@ -49,7 +65,7 @@ export function meshBuilder(measureOnly = false) {
     if (!count || !span || !Number.isFinite(span)) throw Error('Empty or invalid model bounds');
     const center = min.map((x,i) => x+dimensions[i]/2);
     const mesh = {triangles, dimensions, center};
-    if (step) mesh.sourceTriangles = count;
+    if (!measureOnly && count > ASSEMBLY_TRIANGLES) mesh.sourceTriangles = count;
     if (!triangles.length) mesh.previewError = measureOnly ? 'Preview limit: 50 MiB.' : 'Too much detail to draw.';
     return mesh;
   }

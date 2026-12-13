@@ -1,7 +1,7 @@
 // Local, dependency-free 3MF preview parser returning the mesh shape used by web/viewer.mjs.
 // Supports simple Core 3MF ZIPs (stored or raw-deflate via DecompressionStream),
 // units, build transforms and Production components stored inside the package.
-import {MAX_PREVIEW_BYTES, MAX_UPLOAD_BYTES, meshBuilder} from './geometry.mjs';
+import {checkModelSize, meshBuilder} from './geometry.mjs';
 
 const MiB = 1024 ** 2;
 const MAX_MODEL_BYTES = 50 * MiB;
@@ -138,7 +138,7 @@ async function readZipDirectory(file) {
 // allocating. Stop decompression as soon as the stream exceeds that size.
 async function inflateRawBounded(compressed, expectedSize) {
   check(typeof DecompressionStream === 'function', 'Browser lacks DecompressionStream support for 3MF preview');
-  const reader = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+  const reader = compressed.stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
   const output = new Uint8Array(expectedSize);
   let offset = 0;
   while (true) {
@@ -186,8 +186,9 @@ async function extractEntry(file, entry, cdOffset, maxBytes) {
   const { bytes: localName } = await readSlice(file, nameOffset, localNameLen);
   check(decodeUtf8(localName, 'Invalid UTF-8 local filename in 3MF ZIP') === entry.name, 'Mismatched 3MF ZIP local filename');
 
-  const { bytes: payload } = await readSlice(file, dataOffset, entry.compSize);
-  const output = entry.method === 0 ? payload : await inflateRawBounded(payload, entry.uncompSize);
+  const output = entry.method === 0
+    ? (await readSlice(file, dataOffset, entry.compSize)).bytes
+    : await inflateRawBounded(file.slice(dataOffset, dataOffset + entry.compSize), entry.uncompSize);
   check(output.byteLength === entry.uncompSize, '3MF ZIP uncompressed size mismatch');
   check(crc32(output) === entry.crc, '3MF ZIP CRC-32 checksum mismatch');
   return output;
@@ -639,7 +640,7 @@ function buildGeometry(primary, models, measureOnly) {
 
 export async function parse3MF(file, measureOnly = false) {
   check(file instanceof Blob && typeof file.size === 'number' && typeof file.slice === 'function', 'Expected a 3MF File');
-  check(file.size <= (measureOnly ? MAX_UPLOAD_BYTES : MAX_PREVIEW_BYTES), 'Preview limit: 50 MiB');
+  checkModelSize(file.size, measureOnly);
 
   const { entries, cdOffset } = await readZipDirectory(file);
   const find = path => entries.get(path.toLowerCase());
@@ -655,6 +656,7 @@ export async function parse3MF(file, measureOnly = false) {
   for (const path of pending) {
     const entry = find(path);
     check(entry, `Missing 3MF model file: ${path}`);
+    check(entry.uncompSize <= remaining, '3MF model XML size limit: 50 MiB after decompression');
     const bytes = await extractEntry(file, entry, cdOffset, remaining);
     remaining -= bytes.byteLength;
     const model = parseModelXml(bytes, totals, path === primaryPath);

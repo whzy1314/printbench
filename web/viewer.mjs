@@ -1,11 +1,11 @@
-import {MAX_PREVIEW_BYTES, MAX_UPLOAD_BYTES, meshBuilder} from './geometry.mjs';
+import {MAX_PREVIEW_BYTES, checkModelSize, meshBuilder} from './geometry.mjs';
 export {MAX_PREVIEW_BYTES};
 
 // Run archive expansion and large STL scans off the UI thread. A worker lives
 // only for this selection, so switching parts can also cancel the CPU work.
 export async function parseModel(name, data, {upload = false, signal} = {}) {
   const size = data.size ?? data.byteLength;
-  if (size > (upload ? MAX_UPLOAD_BYTES : MAX_PREVIEW_BYTES)) throw Error('Preview limit: 50 MiB');
+  checkModelSize(size, upload);
   signal?.throwIfAborted();
   const measureOnly = size > MAX_PREVIEW_BYTES;
   if (typeof window !== 'undefined' && typeof Worker === 'function' &&
@@ -16,7 +16,7 @@ export async function parseModel(name, data, {upload = false, signal} = {}) {
       return await new Promise((resolve,reject) => {
         abort = () => reject(signal.reason);
         signal?.addEventListener('abort',abort,{once:true});
-        worker.onerror = () => reject(Error('Could not read the model in this browser.'));
+        worker.onerror = worker.onmessageerror = () => reject(Error('Could not read the model in this browser.'));
         worker.onmessage = ({data}) => data.error ? reject(Error(data.error)) : resolve(data.mesh);
         worker.postMessage({name,data,upload}, data instanceof ArrayBuffer ? [data] : []);
       });
@@ -37,8 +37,8 @@ export async function parseModel(name, data, {upload = false, signal} = {}) {
 }
 
 export function parseSTL(buffer, measureOnly = false) {
-  if (!(buffer instanceof ArrayBuffer) || buffer.byteLength > (measureOnly ? MAX_UPLOAD_BYTES : MAX_PREVIEW_BYTES))
-    throw Error('Preview limit: 50 MiB');
+  if (!(buffer instanceof ArrayBuffer)) throw Error('Expected an STL buffer');
+  checkModelSize(buffer.byteLength, measureOnly);
   const mesh = meshBuilder(measureOnly);
   if (buffer.byteLength >= 84) {
     const view = new DataView(buffer), count = view.getUint32(80,true);

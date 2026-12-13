@@ -1034,3 +1034,20 @@ test('removing a model cancels its worker and leaves a same-name replacement mea
   assert.equal(await x.inputValue(),'10');
   assert.equal(await x.evaluate(n=>n.validationMessage),'');
 });
+
+test('an unreadable worker reply releases the worker and allows manual dimensions',async t=>{
+  const {url,page}=await workspace(t);
+  await page.goto(url+'/?view=import');
+  await page.evaluate(()=>{
+    window.Worker=class {
+      postMessage(){ this.onmessageerror?.(new MessageEvent('messageerror')); }
+      terminate(){ window.workerReleased=true; }
+    };
+  });
+  await page.locator('input[type=file]').setInputFiles({name:'bad.3mf',mimeType:'model/3mf',buffer:Buffer.from('invalid')});
+  await page.getByText(/Could not read the model/).waitFor();
+  assert.ok(await page.evaluate(()=>window.workerReleased));
+  const x=page.getByLabel('X (mm)');
+  await x.fill('12');
+  assert.equal(await x.evaluate(n=>n.validationMessage),'');
+});

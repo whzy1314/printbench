@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {parseSTL, projectTriangles, paintTriangles, gridStep, VIEWS, MAX_PREVIEW_BYTES, STLViewer, viewerPreferences} from '../web/viewer.mjs';
+import {parseModel, parseSTL, projectTriangles, paintTriangles, gridStep, VIEWS, MAX_PREVIEW_BYTES, STLViewer, viewerPreferences} from '../web/viewer.mjs';
 import {loadMesh, partLists} from '../web/preview.mjs';
 
 function binary() {
@@ -260,4 +260,10 @@ test('preset changes take the shortest turn, finish exactly, and allow manual in
   viewer.view('Side');
   assert.deepEqual([viewer.yaw,viewer.pitch],VIEWS.Side);
   viewer.destroy();
+});
+
+test('uploads over 64 MiB report the upload limit before reading the file',async()=>{
+  const file={size:64*1024**2+1};
+  await assert.rejects(parseModel('large.3mf',file,{upload:true}),/64 MiB/);
+  await assert.rejects(parseModel('large.3mf',file),/50 MiB/);
 });

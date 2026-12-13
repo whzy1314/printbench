@@ -90,9 +90,15 @@ class ExportTests(unittest.TestCase):
         def fetch(method):
             conn = HTTPConnection('127.0.0.1', server.server_port, timeout=5)
             try:
-                conn.request(method, '/api/projects/tray/revisions/r1/archive.zip')
-                response = conn.getresponse()
-                return response.status, response.headers, response.read()
+                conn.request(method, '/api/projects/tray/revisions/r1/archive.zip',
+                             headers={'Connection': 'close'})
+                # The client can receive Content-Length bytes while the server
+                # is still closing the ZIP and releasing its export slot.
+                with conn.sock.dup() as peer:
+                    response = conn.getresponse()
+                    body = response.read()
+                    self.assertEqual(peer.recv(1), b'')
+                    return response.status, response.headers, body
             finally:
                 conn.close()
 

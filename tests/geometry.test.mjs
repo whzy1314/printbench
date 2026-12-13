@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {compareBounds, printerFit, surfaceArea, checkMesh, assemble} from '../web/geometry.mjs';
+import {compareBounds, printerFit, surfaceArea, checkMesh, assemble, meshBuilder} from '../web/geometry.mjs';
 import {loadAssembly} from '../web/preview.mjs';
 import {MAX_PREVIEW_BYTES} from '../web/viewer.mjs';
 
@@ -108,5 +108,18 @@ test('simplified drawings keep exact assembly extents and cannot supply geometry
     assert.equal(surfaceArea(model),null);
     assert.equal(checkMesh(model).volume,null);
     assert.match(checkMesh(model).message,/full-detail/);
+  }
+});
+
+test('a collapsed or tiny leading mesh does not erase later geometry',()=>{
+  for (const extent of [0,1e-310]) {
+    const builder=meshBuilder();
+    const tiny=[[0,0,0],[extent,0,0],[0,extent,0]];
+    for (let i=0;i<50001;i++) builder.add(tiny);
+    for (const triangle of tetra(2,3,4)) builder.add(triangle);
+    const result=builder.finish();
+    assert.equal(result.sourceTriangles,50005);
+    assert.deepEqual(result.dimensions,[5,7,16]);
+    assert.deepEqual(result.triangles.slice(-4),tetra(2,3,4));
   }
 });
