@@ -222,7 +222,7 @@ function filePanel(panel, source, axes, hint, result) {
     fill();
   }
 
-  async function show(key) {
+  async function show(key, measured) {
     selected = key;
     previewRequest?.abort();
     previewRequest = new AbortController();
@@ -244,25 +244,28 @@ function filePanel(panel, source, axes, hint, result) {
       if (all && failure) throw Error(failure);
       if (targets.some(part => part.error)) throw Error(targets.find(part => part.error).error);
       if (targets.some(part => !part.dimensions)) return;
-      const unavailable = targets.find(part => part.previewError);
+      // A dense part that collapsed during assembly measurement can still open alone in WebGL.
+      const unavailable = targets.find(part => part.previewError && (all || part.file.size>MAX_PREVIEW_BYTES || measured));
       if (unavailable) throw Error(unavailable.previewError + ' Dimensions measured from the original model.');
       if (all && total(parts.map(p => p.file)) > MAX_PREVIEW_BYTES) throw Error('Assembly limit: 50 MiB.');
       if (all && parts.reduce((n,p) => n + p.count, 0) > ASSEMBLY_TRIANGLES) throw Error('Assembly limit: 50,000 triangles.');
       const meshes = [];
       for (const part of targets) {
-        meshes.push(part.mesh || await parseModel(part.file.name, part.file, {signal}));
+        const cached=all || part.mesh?.detail ? part.mesh : null;
+        meshes.push(measured || cached || await parseModel(part.file.name, part.file, {signal,fullDetail:!all}));
         if (signal.aborted) return;
       }
-      const mesh = all ? assemble(meshes) : meshes[0];
+      const mesh = all ? assemble(meshes,targets.map(p=>p.file.name)) : meshes[0];
       const canvas = el('canvas');
       canvas.tabIndex = 0;
       canvas.setAttribute('role','img');
       canvas.setAttribute('aria-label', name + '. Drag or use arrow keys to rotate. Home resets.');
-      preview.replaceChildren(canvas, el('p', name + ' · ' + sizeText(mesh.dimensions), 'muted'));
-      if (mesh.sourceTriangles) preview.append(el('p', 'Simplified preview. Dimensions use the full model.', 'muted'));
+      const pieces=el('div',undefined,'piece-controls');
+      preview.replaceChildren(pieces,canvas, el('p', name + ' · ' + sizeText(mesh.dimensions), 'muted'));
+      if (mesh.sourceTriangles && !mesh.detail) preview.append(el('p', 'Simplified preview. Dimensions use the full model.', 'muted'));
       if (usable(mesh.dimensions)) preview.append(button('Use these dimensions', null, () => choose(key)));
       viewer = new STLViewer([canvas], saved('viewer.v1'));
-      viewer.setMesh(canvas, mesh);
+      viewer.setMesh(canvas, mesh, pieces);
     } catch (e) {
       if (signal.aborted) return;
       preview.replaceChildren(el('p', 'Cannot preview ' + name + '. ' + e.message, 'muted'));
@@ -274,9 +277,11 @@ function filePanel(panel, source, axes, hint, result) {
   async function measure(part) {
     part.started = true;
     active++;
+    let mesh;
+    const fullDetail=selected===part.file.name;
     try {
       part.controller = new AbortController();
-      const mesh = await parseModel(part.file.name, part.file, {upload:true, signal:part.controller.signal});
+      mesh = await parseModel(part.file.name, part.file, {upload:true, signal:part.controller.signal,fullDetail});
       if (!records.has(part.file)) return;
       part.dimensions = mesh.dimensions;
       part.center = mesh.center;
@@ -284,7 +289,8 @@ function filePanel(panel, source, axes, hint, result) {
       part.buildItems = mesh.buildItems;
       part.count = mesh.triangles.length;
       const cached = parts.reduce((n,p) => n + (p.mesh?.triangles.length || 0), 0);
-      if (cached + part.count <= ASSEMBLY_TRIANGLES) part.mesh = mesh;
+      if (cached + part.count <= ASSEMBLY_TRIANGLES)
+        part.mesh = mesh.sourceTriangles ? {...mesh,detail:undefined,pieces:undefined} : mesh;
       part.label.textContent = sizeText(mesh.dimensions);
     } catch (e) {
       part.error = e.message || 'Unreadable model.';
@@ -295,7 +301,8 @@ function filePanel(panel, source, axes, hint, result) {
     }
     if (!records.has(part.file)) return;
     updateSizes();
-    if (selected === part.file.name || (selected === 'assembly' && (failure || dimensions))) show(selected);
+    if (selected === part.file.name) show(selected,fullDetail ? mesh : undefined);
+    else if (selected === 'assembly' && (failure || dimensions)) show(selected);
   }
 
   function pump() {

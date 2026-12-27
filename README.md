@@ -132,7 +132,7 @@ Press **/** to focus search or **⌘K** (**Ctrl+K** on Windows and Linux) to fin
 
 **Settings** controls light, dark or system appearance and the library view. The viewer remembers grid, wireframe, material and color choices. **Printers** saves named build volumes for the viewer's **Printer fit** check. Editing the volume in the viewer can create a custom volume. Profiles never connect to a printer.
 
-Preferences, saved filters, stars and printer profiles use local browser storage for this origin. The UI works without a CDN or a build step. Local Inter and Lucide assets ship with their [licenses](web/licenses.txt).
+Preferences, saved filters, stars and printer profiles use local browser storage for this origin. The UI works without a CDN or a build step. Inter, Lucide and Three.js ship locally with their [licenses](web/licenses.txt).
 
 ## Find a project
 
@@ -150,9 +150,15 @@ Open a project to see **Overview**. **Files** has individual downloads, hashes a
 
 Choose an STL or 3MF with the part selector or open **Parts**. Use the preset views, drag or press the arrow keys to orbit, and press Home to reset. The grid shows millimetres at the current zoom. Wireframe also shows rear edges. Fullscreen appears in supported browsers. Preview verification requires HTTPS or a secure local context such as localhost. Files, notes and reports remain accessible while the preview loads.
 
-Choose **Assembly (all parts)** to preview models together at their original coordinates. Files must share an origin. The combined preview can draw up to 50,000 triangles across 50 MiB of files. An unreadable part stops the assembly preview.
+With WebGL 2, PrintBench draws all the triangles in an individual STL or 3MF, including every part on a 3MF plate. Three.js uses a depth buffer, requests antialiasing and smooths shading across shallow angles while keeping sharp edges distinct. Without WebGL 2, the browser draws a **Simplified preview** for files over 50,000 triangles. Small features can disappear in that view.
 
-For individual models with more than 50,000 triangles, PrintBench groups nearby vertices to draw a **Simplified preview**. Small features can disappear in the drawing. Dimensions and printer fit use the original geometry, and downloads preserve the original files. Surface area and mesh checks are available only for full-detail previews.
+When a preview has multiple pieces, click one or use **Select piece** to highlight it and see its size. Turn on **Move** and drag a piece, or use the arrow keys with the canvas focused. **Isolate** centers the selected piece for inspection. Switch pieces in the menu, or choose **Show all** to see the layout again. **Reset pieces** restores every position. Moves are temporary and never change the file, published dimensions or printer fit.
+
+Piece controls are available in WebGL previews for projects and imports with up to 256 pieces. Each placed 3MF mesh is a piece. For an STL or a single-mesh 3MF, PrintBench separates disconnected shells. Shells sharing a vertex stay together. Revision comparisons keep the original layout.
+
+Choose **Assembly (all parts)** to preview separate files together at their original coordinates. Files must share an origin. The combined preview can draw up to 50,000 triangles across 50 MiB of files and may simplify dense parts. An unreadable part stops the assembly preview.
+
+Dimensions and printer fit always use the original geometry. Downloads preserve the original files. Browser surface area and mesh checks are limited to 50,000 source triangles.
 
 The viewer reports measured bounds in millimetres. It checks the declared dimensions within 0.1 mm on each axis, including reordered axes. A single part in a multi-part revision may differ from the whole project. Use **Check mesh** for edge, vertex and winding checks. The volume estimate requires one connected, closed, consistently wound shell and assumes no self-intersections. Exact vertex coordinates are used. **Printer fit** checks six axis permutations against the usable build volume you enter. It cannot account for diagonal placement, clearance, supports or slicing. These calculations never change published evidence.
 
@@ -302,6 +308,24 @@ git tag -a "$tag" -m "PrintBench $tag"
 git push origin "refs/tags/$tag"
 gh release create "$tag" --verify-tag --title "PrintBench $tag" \
   --notes-file "releases/$tag.md" "$out"/*
+```
+
+## Updating the bundled renderer
+
+Only maintainers updating Three.js need to regenerate `web/three.mjs`. The following commands reproduce the checked-in module. Keep the version and MIT notice in `web/licenses.txt` in sync.
+
+```sh
+deps=$(mktemp -d) || exit 1
+out="$PWD/web/three.mjs"
+(
+  set -e
+  cd "$deps"
+  npm install --ignore-scripts --no-save three@0.188.0 esbuild@0.27.7
+  echo 'export {AmbientLight, BufferAttribute, BufferGeometry, DirectionalLight, DoubleSide, Group, Mesh,
+    MeshBasicMaterial, MeshPhongMaterial, OrthographicCamera, Ray, Scene, SRGBColorSpace, Vector3, WebGLRenderer} from "three"' > exports.js
+  node_modules/.bin/esbuild exports.js --bundle --format=esm --minify --outfile="$out" \
+    --banner:js="// Three.js 0.188.0 (MIT). See licenses.txt."
+)
 ```
 
 ## Tests

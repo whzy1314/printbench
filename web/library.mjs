@@ -1,6 +1,6 @@
 import {app, el, link, enc, projectURL, fileURL, api, icon, toast, remember, preference} from './api.mjs';
 import {loadMesh} from './preview.mjs';
-import {projectTriangles, paintTriangles, VIEWS, COLORS} from './viewer.mjs';
+import {drawThumbnail, COLORS} from './viewer.mjs';
 
 const favoritesKey='printbench.favorites.v1';
 
@@ -46,11 +46,7 @@ function thumbnailQueue() {
     canvas.setAttribute('aria-label','Isometric preview of '+part.name);
     const colors=[COLORS.Jade,COLORS.Sky,COLORS.Iris,COLORS.Amber,COLORS.Rose];
     const color=colors[Array.from(p.id).reduce((sum,c)=>sum+c.charCodeAt(0),0)%colors.length];
-    const args=[mesh,...VIEWS.Isometric,1.22,canvas.width,canvas.height];
-    const triangles=projectTriangles(...args);
-    const ctx=canvas.getContext('2d');
-    if(triangles.length) paintTriangles(ctx,triangles,false,color);
-    else paintTriangles(ctx,projectTriangles(...args,undefined,true),true,color);
+    drawThumbnail(canvas,mesh,color);
     node.replaceChildren(canvas,el('span',part.name,'part-caption'));
   }
   return (node,p)=>{

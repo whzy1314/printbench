@@ -1,13 +1,20 @@
-import {MAX_PREVIEW_BYTES, checkModelSize, meshBuilder} from './geometry.mjs';
+import {MAX_PREVIEW_BYTES, checkModelSize, meshBuilder, renderBuffers} from './geometry.mjs';
 export {MAX_PREVIEW_BYTES};
 
+let graphics, loading;
 // Run archive expansion and large STL scans off the UI thread. A worker lives
 // only for this selection, so switching parts can also cancel the CPU work.
-export async function parseModel(name, data, {upload = false, signal} = {}) {
+export async function parseModel(name, data, {upload = false, signal, fullDetail} = {}) {
   const size = data.size ?? data.byteLength;
   checkModelSize(size, upload);
   signal?.throwIfAborted();
   const measureOnly = size > MAX_PREVIEW_BYTES;
+  if (typeof document !== 'undefined' && !measureOnly) {
+    loading ??= import('./webgl.mjs').then(m=>m.createRenderer()).catch(()=>null);
+    graphics = await loading;
+    signal?.throwIfAborted();
+    fullDetail = Boolean(graphics) && fullDetail!==false;
+  }
   if (typeof window !== 'undefined' && typeof Worker === 'function' &&
       (size > 2*1024**2 || /\.3mf$/i.test(name))) {
     const worker = new Worker(new URL('./model-worker.mjs', import.meta.url), {type:'module'});
@@ -18,7 +25,7 @@ export async function parseModel(name, data, {upload = false, signal} = {}) {
         signal?.addEventListener('abort',abort,{once:true});
         worker.onerror = worker.onmessageerror = () => reject(Error('Could not read the model in this browser.'));
         worker.onmessage = ({data}) => data.error ? reject(Error(data.error)) : resolve(data.mesh);
-        worker.postMessage({name,data,upload}, data instanceof ArrayBuffer ? [data] : []);
+        worker.postMessage({name,data,upload,fullDetail}, data instanceof ArrayBuffer ? [data] : []);
       });
     } finally {
       signal?.removeEventListener('abort',abort);
@@ -28,18 +35,26 @@ export async function parseModel(name, data, {upload = false, signal} = {}) {
   let mesh;
   if (/\.3mf$/i.test(name)) {
     const {parse3MF} = await import('./three-mf.mjs');
-    mesh = await parse3MF(data instanceof Blob ? data : new Blob([data]), measureOnly);
+    mesh = await parse3MF(data instanceof Blob ? data : new Blob([data]), measureOnly, fullDetail);
   } else {
-    mesh = parseSTL(data instanceof ArrayBuffer ? data : await data.arrayBuffer(), measureOnly);
+    mesh = parseSTL(data instanceof ArrayBuffer ? data : await data.arrayBuffer(), measureOnly, fullDetail);
   }
   if (mesh.previewError && !upload) throw Error(mesh.previewError);
+  if (fullDetail && !mesh.previewError) {
+    mesh.detail ??= renderBuffers(mesh);
+    if (!mesh.pieces) {
+      const {splitShells}=await import('./pieces.mjs');
+      const counts=splitShells(mesh.detail.positions,mesh.detail.normals);
+      if (counts) mesh.pieces=counts.map(count=>({count}));
+    }
+  }
   return mesh;
 }
 
-export function parseSTL(buffer, measureOnly = false) {
+export function parseSTL(buffer, measureOnly = false, fullDetail = false) {
   if (!(buffer instanceof ArrayBuffer)) throw Error('Expected an STL buffer');
   checkModelSize(buffer.byteLength, measureOnly);
-  const mesh = meshBuilder(measureOnly);
+  const mesh = meshBuilder(measureOnly, fullDetail);
   if (buffer.byteLength >= 84) {
     const view = new DataView(buffer), count = view.getUint32(80,true);
     if (84 + count*50 === buffer.byteLength) {
@@ -168,23 +183,41 @@ function axes(ctx, yaw, pitch, height) {
 }
 
 // Ground the model without adding a false floor to the measurement grid.
-function shadow(ctx, triangles) {
-  let bottom = -Infinity, left = Infinity, right = -Infinity;
-  for (const {points} of triangles) for (const [x,y] of points) {
-    left = Math.min(left,x);
-    right = Math.max(right,x);
-    bottom = Math.max(bottom,y);
-  }
-  if (!Number.isFinite(bottom) || !(right > left)) return;
+function shadow(ctx, [x,y,z], yaw, pitch, scale, width, viewport) {
+  const c=Math.abs(Math.cos(yaw)), s=Math.abs(Math.sin(yaw));
+  const extent=(x*c+y*s)*scale;
+  const bottom=viewport/2+((x*s+y*c)*Math.abs(Math.sin(pitch))+z*Math.abs(Math.cos(pitch)))*scale/2;
+  if (!Number.isFinite(bottom) || !(extent>0)) return;
   ctx.save();
-  ctx.translate((left+right)/2,bottom);
-  ctx.scale((right-left)*0.59,Math.min((right-left)*0.12,38));
+  ctx.translate(width/2,bottom);
+  ctx.scale(extent*0.59,Math.min(extent*0.12,38));
   const gradient = ctx.createRadialGradient(0,0,0,0,0,1);
   gradient.addColorStop(0,'rgba(10,22,28,0.24)');
   gradient.addColorStop(1,'rgba(10,22,28,0)');
   ctx.fillStyle = gradient;
   ctx.fillRect(-1,-1,2,2);
   ctx.restore();
+}
+
+function drawWebGL(ctx,mesh,view) {
+  try { return graphics?.draw(ctx,mesh,view); }
+  catch (e) {
+    console.warn('Switching to Canvas preview.',e);
+    return false;
+  }
+}
+
+export function drawThumbnail(canvas,mesh,color) {
+  const {width,height}=canvas, ctx=canvas.getContext('2d');
+  const [yaw,pitch]=VIEWS.Isometric;
+  const scale=pixelsPerMm(width,height,1.22,Math.hypot(...mesh.dimensions));
+  const drawn=drawWebGL(ctx,mesh,{width,height,viewport:height,scale,yaw,pitch,color});
+  graphics?.dispose(mesh);
+  if (drawn) return;
+  const args=[mesh,yaw,pitch,1.22,width,height];
+  const triangles=projectTriangles(...args);
+  if (triangles.length) paintTriangles(ctx,triangles,false,color);
+  else paintTriangles(ctx,projectTriangles(...args,undefined,true),true,color);
 }
 
 // Each comparison owns a single camera, including the scale in pixels per mm.
@@ -216,25 +249,40 @@ export class STLViewer {
   }
 
   bind(canvas) {
-    let last;
+    let last,dragging,moved;
     const on = (name, fn) => canvas.addEventListener(name, fn, {signal: this.events.signal});
     on('pointerdown', e => {
-      if (!e.isPrimary) return;
+      if (!e.isPrimary || e.button!==0) return;
       canvas.setPointerCapture(e.pointerId);
+      const pieces=this.activePieces;
+      dragging=pieces?.moving && pieces.selectAt(e.clientX,e.clientY);
+      moved=false;
       last = [e.clientX, e.clientY];
     });
     on('pointermove', e => {
       if (!last || !e.isPrimary) return;
-      this.rotate((e.clientX-last[0])*0.012, (e.clientY-last[1])*0.012);
+      const dx=e.clientX-last[0], dy=e.clientY-last[1];
+      if (!moved && Math.hypot(dx,dy)<3) return;
+      moved=true;
+      if (dragging) this.activePieces?.translate(dx,dy);
+      else this.rotate(dx*0.012,dy*0.012);
       last = [e.clientX, e.clientY];
+    });
+    on('pointerup', e=>{
+      if (!e.isPrimary) return;
+      if (last && !moved && !this.activePieces?.moving) this.activePieces?.selectAt(e.clientX,e.clientY);
+      last=null;
     });
     on('lostpointercapture', () => { last = null; });
     on('keydown', e => {
       const moves = {ArrowLeft:[-0.2,0], ArrowRight:[0.2,0], ArrowUp:[0,0.2], ArrowDown:[0,-0.2]};
       if (Object.hasOwn(moves, e.key)) {
         e.preventDefault();
-        this.rotate(...moves[e.key]);
+        const [x,y]=moves[e.key];
+        if (this.activePieces?.moving) this.activePieces.translate(x*50,-y*50);
+        else this.rotate(x,y);
       }
+      if (e.key==='Escape') this.activePieces?.clear();
       if (e.key === 'Home') {
         e.preventDefault();
         this.reset();
@@ -242,9 +290,26 @@ export class STLViewer {
     });
   }
 
-  setMesh(canvas, mesh) {
+  get activePieces() {
+    return this.pieceHost?.hidden ? null : this.pieces;
+  }
+
+  setMesh(canvas, mesh, pieceHost) {
+    const previous=this.meshes.get(canvas);
+    if (previous) graphics?.dispose(previous);
+    if (graphics && !this.listening) {
+      this.listening=true;
+      for (const event of ['webglcontextlost','webglcontextrestored'])
+        graphics.canvas.addEventListener(event,()=>this.schedule(),{signal:this.events.signal});
+    }
     if (mesh) this.meshes.set(canvas, mesh);
     else this.meshes.delete(canvas);
+    if (pieceHost) {
+      this.pieceHost=pieceHost;
+      pieceHost.replaceChildren();
+      canvas.classList.remove('moving');
+      this.pieces=mesh && graphics?.controls(mesh,pieceHost,canvas,this);
+    }
     canvas.hidden = !mesh;
     this.schedule();
   }
@@ -305,6 +370,7 @@ export class STLViewer {
     this.events.abort();
     this.resize.disconnect();
     if (this.frame !== undefined) cancelAnimationFrame(this.frame);
+    for (const mesh of this.meshes.values()) graphics?.dispose(mesh);
     this.meshes.clear();
   }
 
@@ -312,20 +378,38 @@ export class STLViewer {
     const width = canvas.clientWidth, height = canvas.clientHeight;
     if (!width || !height) return;
     const ratio = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(width * ratio);
-    canvas.height = Math.round(height * ratio);
+    if (canvas.width!==Math.round(width*ratio)) canvas.width=Math.round(width*ratio);
+    if (canvas.height!==Math.round(height*ratio)) canvas.height=Math.round(height*ratio);
     const ctx = canvas.getContext('2d');
-    ctx.scale(ratio, ratio);
+    ctx.setTransform(ratio,0,0,ratio,0,0);
+    ctx.clearRect(0,0,width,height);
+    ctx.textAlign='start';
     const {color,material,wireframe,grid} = this.preferences;
     const overlay = this.mode === 'overlay' && canvas === this.second;
     // Reserve room for the floating toolbar at the default fit.
     const viewport = Math.max(1,height - this.bottomInset);
-    if (!overlay && grid) drawGrid(ctx, width, height, pixelsPerMm(width, viewport, this.zoom, span),
+    const focus=this.activePieces?.focus;
+    const scale=pixelsPerMm(width,viewport,this.zoom,(focus && Math.hypot(...focus)) || span);
+    if (!overlay && grid) drawGrid(ctx, width, height, scale,
       getComputedStyle(canvas).color, viewport/2);
-    const triangles = projectTriangles(mesh, this.yaw, this.pitch, this.zoom, width, viewport, span, wireframe);
     const tint = overlay ? (color==='Amber' ? 'Sky' : 'Amber') : color;
-    if (!overlay && !wireframe) shadow(ctx, triangles);
-    paintTriangles(ctx, triangles, wireframe, COLORS[tint], material);
+    const {yaw,pitch}=this;
+    if (!overlay && !wireframe) shadow(ctx,focus || mesh.dimensions,yaw,pitch,scale,width,viewport);
+    const drawn=drawWebGL(ctx,mesh,{width,height,viewport,scale,yaw,pitch,wireframe,color:COLORS[tint],material});
+    if (this.pieceHost && this.pieceHost.hidden===drawn) {
+      this.pieceHost.hidden=!drawn;
+      canvas.classList.toggle('moving',Boolean(this.activePieces?.moving));
+      this.schedule();
+    }
+    if (!drawn) {
+      const triangles=projectTriangles(mesh,yaw,pitch,this.zoom,width,viewport,span,wireframe);
+      paintTriangles(ctx, triangles, wireframe, COLORS[tint], material);
+      if (mesh.detail && mesh.sourceTriangles) {
+        ctx.fillStyle=getComputedStyle(canvas).color;
+        ctx.font='12px system-ui';
+        ctx.fillText(mesh.triangles.length ? 'Simplified preview · WebGL unavailable' : 'WebGL unavailable',14,42);
+      }
+    }
     if (!overlay) axes(ctx, this.yaw, this.pitch, viewport);
   }
 }

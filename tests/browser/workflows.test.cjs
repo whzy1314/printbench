@@ -925,6 +925,33 @@ test('an assembly above the drawing limit still has measured dimensions',async t
   assert.equal(await page.locator('.upload-list').getByText('10 × 4 × 5 mm').count(),1);
 });
 
+test('a dense part with no drawable fallback never silently disappears from an upload assembly',async t=>{
+  const {url,page,click,dir}=await workspace(t);
+  const count=50001, data=Buffer.alloc(84+50*count);
+  data.writeUInt32LE(count,80);
+  for(let i=0;i<count;i++){
+    const x=i===0 ? 1024 : 0;
+    [x,0,0, x+0.1,0,0, x,0.1,0.1].forEach((v,j)=>data.writeFloatLE(v,96+50*i+4*j));
+  }
+  const path=join(dir,'fine.stl');
+  fs.writeFileSync(path,data);
+  await page.goto(url+'/?view=import');
+  const picker=page.locator('input[type=file]');
+  await picker.setInputFiles(path);
+  const fine=page.getByRole('img',{name:/fine.stl/});
+  await fine.waitFor();
+  await picker.setInputFiles(join(dir,'box.stl'));
+  await page.getByText(/Cannot preview Assembly.*Too much detail to draw/).waitFor();
+  assert.equal(await page.locator('.archive-project canvas').count(),0);
+  await click('fine.stl');
+  await fine.waitFor();
+  await page.reload();
+  await picker.setInputFiles([path,join(dir,'box.stl')]);
+  await page.getByText(/Cannot preview Assembly.*Too much detail to draw/).waitFor();
+  await click('fine.stl');
+  await fine.waitFor();
+});
+
 test('Settings identifies the running PrintBench software version',async t=>{
   const {url,page}=await workspace(t);
   await page.goto(url+'/?view=settings');
@@ -966,15 +993,13 @@ test('flat assemblies can be previewed but need a manual thickness',async t=>{
   assert.equal(await page.getByLabel('Z (mm)').inputValue(),'');
 });
 
-test('a dense 3MF with large attachments measures the whole layout and publishes the original',async t=>{
-  const {url,page,dir,click}=await workspace(t,true);
-  page.setDefaultTimeout(15000);
-  const path=join(dir,'plates.3mf');
+function writeDensePlates3MF(path, withAttachment=false) {
   execFileSync('python3',['-c',`
 from zipfile import ZipFile, ZIP_DEFLATED
 import sys
 with ZipFile(sys.argv[1], 'w') as z:
-    z.writestr('Auxiliaries/guide.pdf',bytes(21*1024*1024))
+    if sys.argv[2] == '1':
+        z.writestr('Auxiliaries/guide.pdf',bytes(21*1024*1024))
     z.writestr('3D/3dmodel.model', """<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
       <resources><object id="1"><mesh><vertices>
         <vertex x="0" y="0" z="0"/><vertex x="5" y="0" z="0"/><vertex x="0" y="6" z="0"/><vertex x="0" y="0" z="3"/>
@@ -983,21 +1008,208 @@ with ZipFile(sys.argv[1], 'w') as z:
       </triangles></mesh></object></resources><build>
         <item objectid="1"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 85 0 0"/>
       </build></model>""",compress_type=ZIP_DEFLATED)
-`,path]);
+`,path,withAttachment?'1':'0']);
+}
+
+function denseBoxStl(nx=100, ny=50) {
+  const lx=40, ly=20, lz=12;
+  const count=12*nx*ny;
+  const buf=Buffer.alloc(84+50*count);
+  buf.writeUInt32LE(count,80);
+  let off=84;
+  function tri(n, a, b, c) {
+    for(const v of [n,a,b,c]) for(let i=0;i<3;i++) { buf.writeFloatLE(v[i],off); off+=4; }
+    off+=2;
+  }
+  const faces=[
+    [[0,0,1], (u,v)=>[u*lx,v*ly,lz]],
+    [[0,0,-1], (u,v)=>[v*lx,u*ly,0]],
+    [[0,1,0], (u,v)=>[v*lx,ly,u*lz]],
+    [[0,-1,0], (u,v)=>[u*lx,0,v*lz]],
+    [[1,0,0], (u,v)=>[lx,u*ly,v*lz]],
+    [[-1,0,0], (u,v)=>[0,v*ly,u*lz]],
+  ];
+  for(const [n,at] of faces){
+    for(let ix=0;ix<nx;ix++) for(let iy=0;iy<ny;iy++){
+      const u0=ix/nx, u1=(ix+1)/nx, v0=iy/ny, v1=(iy+1)/ny;
+      const p00=at(u0,v0), p10=at(u1,v0), p11=at(u1,v1), p01=at(u0,v1);
+      tri(n,p00,p10,p11);
+      tri(n,p00,p11,p01);
+    }
+  }
+  return buf;
+}
+
+test('a dense 3MF with large attachments measures the whole layout and publishes the original',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  page.setDefaultTimeout(15000);
+  const path=join(dir,'plates.3mf');
+  writeDensePlates3MF(path,true);
   await page.goto(url+'/?view=import');
   await page.locator('input[type=file]').setInputFiles(path);
   await page.getByRole('img',{name:/plates.3mf/}).waitFor();
-  await page.getByText(/Simplified preview/).waitFor();
+  assert.equal(await page.getByText(/Simplified preview/).count(),0);
   await page.getByText(/spacing between/).waitFor();
+  await page.getByLabel('Select piece').selectOption('1');
+  await click('Move');
+  await page.locator('.archive-project canvas').press('ArrowLeft');
   assert.deepEqual(await page.locator('.upload-bounds input').evaluateAll(xs=>xs.map(x=>x.valueAsNumber)),[90,6,3]);
   await page.getByLabel('Description',{exact:true}).fill('Two plates');
   await click('Publish project');
   await page.waitForURL('**/?project=plates&revision=r1');
-  await page.getByText(/Simplified preview.*SHA-256 verified/).waitFor();
+  await page.getByText(/90 × 6 × 3 mm · 508[,\s.]?070 triangles · SHA-256 verified/).waitFor();
+  assert.equal(await page.getByText(/Simplified preview/).count(),0);
   assert.equal(await page.getByRole('button',{name:/Check mesh/}).count(),0);
   const manifest=await (await page.request.get(url+'/api/projects/plates')).json();
   assert.deepEqual(manifest.dimensions_mm,[90,6,3]);
   assert.equal(manifest.artifacts[0].sha256,require('node:crypto').createHash('sha256').update(fs.readFileSync(path)).digest('hex'));
+});
+
+test('a dense 3MF falls back to a simplified preview when WebGL2 is unavailable',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  page.setDefaultTimeout(15000);
+  await page.addInitScript(()=>{
+    const get=HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext=function(type,...args){
+      return type==='webgl2' ? null : get.call(this,type,...args);
+    };
+  });
+  const path=join(dir,'plates.3mf');
+  writeDensePlates3MF(path,false);
+  await page.goto(url+'/?view=import');
+  await page.locator('input[type=file]').setInputFiles(path);
+  await page.getByRole('img',{name:/plates.3mf/}).waitFor();
+  await page.getByText(/Simplified preview/).waitFor();
+  assert.deepEqual(await page.locator('.upload-bounds input').evaluateAll(xs=>xs.map(x=>x.valueAsNumber)),[90,6,3]);
+  await page.getByLabel('Description',{exact:true}).fill('Fallback plates');
+  await click('Publish project');
+  await page.waitForURL('**/?project=plates&revision=r1');
+  await page.getByText(/Simplified preview · 508[,\s.]?070 source triangles · SHA-256 verified/).waitFor();
+  assert.equal(await page.getByRole('button',{name:/Check mesh/}).count(),0);
+});
+
+test('full-detail viewer draws over 50,000 triangles with WebGL2 depth, antialias and interactive rotation',async t=>{
+  const {url,page,dir,button}=await workspace(t);
+  page.setDefaultTimeout(15000);
+  fs.writeFileSync(join(dir,'dense-box.stl'),denseBoxStl(100,50));
+  const spec=join(dir,'dense.json');
+  fs.writeFileSync(spec,JSON.stringify({id:'dense',name:'Dense box',revision:'r1',
+    dimensions_mm:[40,20,12],notes:'Full detail WebGL2 test',requirements:['Smooth'],artifacts:['dense-box.stl']}));
+  execFileSync('python3',['-m','printbench','--data',join(dir,'library'),'publish','--spec',spec,'--source',dir]);
+  await page.addInitScript(()=>{
+    const proto=WebGL2RenderingContext.prototype, draw=proto.drawArrays;
+    window.draws=[];
+    proto.drawArrays=function(mode,first,count){
+      if(mode===this.TRIANGLES){
+        window.draws.push({triangles:count/3,depth:this.isEnabled(this.DEPTH_TEST) && this.getParameter(this.DEPTH_BITS)>0,
+          antialias:this.getContextAttributes().antialias});
+        window.gl=this;
+      }
+      return draw.call(this,mode,first,count);
+    };
+  });
+  await page.goto(url+'/?project=dense&revision=r1');
+  await page.getByText(/40 × 20 × 12 mm · 60[,\s.]?000 triangles · SHA-256 verified/).waitFor();
+  await button('Grid').click();
+  const canvas=page.locator('canvas[role=img]');
+  const pixels=()=>canvas.evaluate(async c=>{
+    await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+    const ctx=c.getContext('2d');
+    const [r,g]=ctx.getImageData(c.width/2,c.height/2,1,1).data;
+    return {jade:g>r+20,image:c.toDataURL(),draw:window.draws.at(-1),frames:window.draws.length};
+  });
+  const before=await pixels();
+  assert.deepEqual(before.draw,{triangles:60000,depth:true,antialias:true});
+  assert.ok(before.jade);
+  await canvas.press('ArrowRight');
+  const after=await pixels();
+  assert.ok(after.jade && after.frames>before.frames && after.image!==before.image);
+  await page.evaluate(()=>{window.loss=window.gl.getExtension('WEBGL_lose_context');window.loss.loseContext();});
+  await page.waitForFunction(()=>window.gl.isContextLost());
+  const fallback=await pixels();
+  assert.ok(fallback.jade);
+  await page.evaluate(()=>window.loss.restoreContext());
+  await page.waitForFunction(n=>window.draws.length>n,fallback.frames);
+  assert.deepEqual((await pixels()).draw,before.draw);
+});
+
+test('select, drag, inspect and reset individual shells without changing the source',async t=>{
+  const {url,page,click,dir,fits}=await workspace(t);
+  const file='shells.stl';
+  const shell=x=>offsetPart(file,x).buffer.toString().split('\n').slice(1,-2).join('\n');
+  fs.writeFileSync(join(dir,file),'solid pieces\n'+shell(-20)+'\n'+shell(10)+'\nendsolid pieces');
+  const spec={id:'shells',name:'Shells',revision:'r1',dimensions_mm:[40,12,8],notes:'Test',requirements:['Fit'],artifacts:[file]};
+  fs.writeFileSync(join(dir,'shells.json'),JSON.stringify(spec));
+  execFileSync('python3',['-m','printbench','--data',join(dir,'library'),'publish','--spec',join(dir,'shells.json'),'--source',dir]);
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.addInitScript(()=>{
+    const lost=WebGL2RenderingContext.prototype.isContextLost;
+    WebGL2RenderingContext.prototype.isContextLost=function(){
+      return window.forceLoss || lost.call(this);
+    };
+  });
+  await page.goto(url+'/?project=shells');
+  const piece=page.getByLabel('Select piece');
+  await piece.waitFor();
+  const canvas=page.locator('.model-window canvas');
+  const pixels=()=>canvas.evaluate(async c=>{
+    await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+    return c.toDataURL();
+  });
+  await click('Top');
+  const before=await pixels();
+  const {x,y,width,height}=await canvas.boundingBox();
+  const scale=Math.min(width,height-56)*0.8/Math.hypot(40,12,8);
+  const px=x+width/2-17*scale, py=y+(height-56)/2+3*scale;
+  await page.mouse.click(px,py);
+  assert.equal(await piece.inputValue(),'0');
+  const selected=await pixels();
+  assert.ok(before!==selected);
+  await click('Move');
+  for(let i=0;i<8;i++) await canvas.press('ArrowUp');
+  await click('Move');
+  await page.mouse.click(px,py-80);
+  assert.equal(await piece.inputValue(),'0','Up moves the piece toward the top of the screen');
+  await click('Move');
+  for(let i=0;i<8;i++) await canvas.press('ArrowDown');
+  assert.ok(await pixels()===selected);
+  await page.mouse.move(px,py);
+  await page.mouse.down();
+  await page.mouse.move(px,py-95,{steps:4});
+  await page.mouse.up();
+  assert.ok(await pixels()!==selected);
+  await click('Move');
+  await page.mouse.click(px,py);
+  assert.equal(await piece.inputValue(),'');
+  await page.mouse.click(px,py-95);
+  assert.equal(await piece.inputValue(),'0');
+  await click('Isolate');
+  assert.ok(await page.getByRole('button',{name:'Move',exact:true}).isDisabled());
+  await piece.selectOption('1');
+  await page.locator('.piece-controls').getByText(/10 × 12 × 8 mm/).waitFor();
+  await click('Show all');
+  await click('Reset pieces');
+  assert.equal(await piece.inputValue(),'');
+  assert.ok(await pixels()===before);
+  const loseContext=async value=>{
+    await page.evaluate(v=>window.forceLoss=v,value);
+    await click('Top');
+    await piece.waitFor({state:value ? 'hidden' : 'visible'});
+    return pixels();
+  };
+  await piece.selectOption('0');
+  await click('Move');
+  const fallback=await loseContext(true);
+  assert.equal(await canvas.evaluate(c=>c.classList.contains('moving')),false);
+  await loseContext(false);
+  assert.equal(await canvas.evaluate(c=>c.classList.contains('moving')),true);
+  await click('Isolate');
+  const isolated=await pixels();
+  assert.ok(await loseContext(true)===fallback,'fallback uses the complete model grid and shadow');
+  assert.ok(await loseContext(false)===isolated,'restored WebGL retains the isolated view');
+  await page.getByText(/40 × 12 × 8 mm .*SHA-256 verified/).waitFor();
+  await page.setViewportSize({width:375,height:740});
+  await fits();
 });
 
 test('a model above 50 MiB can supply dimensions without drawing or manual input',async t=>{

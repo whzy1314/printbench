@@ -6,6 +6,9 @@
 !web/index.html
 !web/style.css
 !web/viewer.mjs
+!web/webgl.mjs
+!web/pieces.mjs
+!web/three.mjs
 !web/model-worker.mjs
 !web/preview.css
 !web/preview.mjs

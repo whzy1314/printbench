@@ -11,7 +11,7 @@ export function partLists(projects) {
   return lists.map(parts => ({parts, initial: shared ? parts.findIndex(a => key(a) === key(shared)) : 0}));
 }
 
-export async function loadMesh(project, part, signal) {
+export async function loadMesh(project, part, signal, fullDetail) {
   const format = /\.3mf$/i.test(part.name) ? '3MF' : 'STL';
   if (part.bytes > MAX_PREVIEW_BYTES) throw Error('Preview limit: 50 MiB');
   if (!globalThis.crypto?.subtle) throw Error('Open over HTTPS or localhost to verify models');
@@ -24,7 +24,7 @@ export async function loadMesh(project, part, signal) {
   signal.throwIfAborted();
   const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
   if (hash !== part.sha256) throw Error(format + ' hash mismatch');
-  return parseModel(part.name, buffer, {signal});
+  return parseModel(part.name, buffer, {signal,fullDetail});
 }
 
 export async function loadAssembly(project, parts, signal) {
@@ -34,7 +34,7 @@ export async function loadAssembly(project, parts, signal) {
   for (const part of parts) {
     signal.throwIfAborted();
     try {
-      const mesh=await loadMesh(project,part,signal);
+      const mesh=await loadMesh(project,part,signal,false);
       count+=mesh.triangles.length;
       if (count>ASSEMBLY_TRIANGLES) throw Error('Assembly limit: 50,000 triangles');
       meshes.push(mesh);
@@ -43,7 +43,7 @@ export async function loadAssembly(project, parts, signal) {
       throw Error(part.name+': '+error.message);
     }
   }
-  return assemble(meshes);
+  return assemble(meshes,parts.map(p=>p.name));
 }
 
 const metric = n => Number(n.toPrecision(6)).toLocaleString('en-US',{maximumSignificantDigits:6});
@@ -78,7 +78,7 @@ function describeMesh(panel, mesh, assembly, signal) {
   const row=element('div',undefined,'mesh-measures');
   if (panel.comparing) geometry.append(element('strong',project.revision));
   if (mesh.sourceTriangles)
-    row.append(element('span','Dimensions use the full model. Surface area and mesh checks require a full-detail preview.'));
+    row.append(element('span','Dimensions use the full model. Surface area and mesh checks are limited to 50,000 source triangles.'));
   else row.append(element('span','Surface area · '+areaText),check);
   geometry.append(row,bounds,element('p','Declared · '+sizeText(project.dimensions_mm)+' mm'+tolerance,'muted'),result);
   if (assembly) geometry.append(element('p','All models in their original coordinates. Check that they share an origin.','muted'));
@@ -160,7 +160,7 @@ function bindPart(panel, viewer, events, update) {
     const assembly = select.value==='assembly';
     const part = parts[select.selectedIndex];
     const label = assembly ? 'assembly' : part.name;
-    viewer.setMesh(canvas, null);
+    viewer.setMesh(canvas, null, panel.pieceHost);
     geometry.replaceChildren();
     panel.dimensions=null;
     panel.loadFailed=false;
@@ -170,8 +170,9 @@ function bindPart(panel, viewer, events, update) {
       const mesh = assembly ? await loadAssembly(project,parts,signal) : await loadMesh(project,part,signal);
       if (signal.aborted) return;
       canvas.setAttribute('aria-label', project.revision+' · '+label+'. Use arrow keys to rotate or Home to reset.');
-      viewer.setMesh(canvas, mesh);
-      const detail = mesh.sourceTriangles ? 'Simplified preview · '+mesh.sourceTriangles.toLocaleString()+' source' : mesh.triangles.length.toLocaleString();
+      viewer.setMesh(canvas, mesh, panel.pieceHost);
+      const count = (mesh.sourceTriangles ?? mesh.triangles.length).toLocaleString();
+      const detail = mesh.sourceTriangles && !mesh.detail ? 'Simplified preview · '+count+' source' : count;
       status.textContent = sizeText(mesh.dimensions)+' mm · '+detail+' triangles · SHA-256 verified';
       describeMesh(panel,mesh,assembly,signal);
       panel.dimensions=mesh.dimensions;
@@ -444,6 +445,10 @@ export function renderPreview(container, projects) {
   const viewer = new STLViewer(active.map(p => p.canvas),saved,56);
   const header = partsBar(panels,signal);
   container.replaceChildren(header,stage,captions);
+  if (!comparing) {
+    panels[0].pieceHost=element('div',undefined,'piece-controls');
+    stage.before(panels[0].pieceHost);
+  }
   const comparison = comparing ? comparisonControls(stage,panels,viewer,header) : null;
   if (comparison) container.append(comparison.delta);
   const hint = comparing ? 'When both models load, they share a scale and are centered separately. ' : '';

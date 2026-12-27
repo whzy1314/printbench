@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {compareBounds, printerFit, surfaceArea, checkMesh, assemble, meshBuilder} from '../web/geometry.mjs';
+import {compareBounds, printerFit, surfaceArea, checkMesh, assemble, meshBuilder, renderBuffers} from '../web/geometry.mjs';
 import {loadAssembly} from '../web/preview.mjs';
 import {MAX_PREVIEW_BYTES} from '../web/viewer.mjs';
 
@@ -107,7 +107,7 @@ test('simplified drawings keep exact assembly extents and cannot supply geometry
   for (const model of [simplified,combined]) {
     assert.equal(surfaceArea(model),null);
     assert.equal(checkMesh(model).volume,null);
-    assert.match(checkMesh(model).message,/full-detail/);
+    assert.match(checkMesh(model).message,/50,000/);
   }
 });
 
@@ -122,4 +122,40 @@ test('a collapsed or tiny leading mesh does not erase later geometry',()=>{
     assert.deepEqual(result.dimensions,[5,7,16]);
     assert.deepEqual(result.triangles.slice(-4),tetra(2,3,4));
   }
+});
+
+test('dense GPU buffers preserve every face and centre the model before rounding',()=>{
+  const builder=meshBuilder(false,true);
+  const base=1e9;
+  const [first,last]=tetra(base,base,base);
+  for (let i=0;i<50000;i++) builder.add(first);
+  builder.add(last);
+  const mesh=builder.finish();
+  assert.deepEqual(mesh.dimensions,[3,4,12]);
+  assert.equal(mesh.detail.positions.length,50001*9);
+  assert.deepEqual(mesh.detail.positions.slice(-9),new Float32Array(last.flatMap(p=>p.map((x,i)=>(x-mesh.center[i])/13))));
+  assert.equal(mesh.detail.normals.length,mesh.detail.positions.length);
+  assert.ok(mesh.detail.normals.every(Number.isFinite));
+  assert.equal(mesh.triangles.length,2);
+  assert.equal(surfaceArea(mesh),null);
+  assert.equal(checkMesh(mesh).volume,null);
+});
+
+test('crease normals smooth a shallow bend but leave a square edge sharp',()=>{
+  const a=[0,0,0], b=[1,0,0];
+  const faces=[[a,b,[0,1,0]],[b,a,[0,-1,0.25]],[b,a,[0,0,1]]];
+  const {positions,normals}=renderBuffers({triangles:faces,center:[0,0,0],dimensions:[1,0,0]});
+  assert.deepEqual(positions,new Float32Array(faces.flat(2)));
+  assert.deepEqual(normals.slice(0,3),normals.slice(12,15));
+  assert.ok(normals[1]>0 && normals[1]<0.25);
+  assert.ok(Math.abs(Math.hypot(...normals.slice(0,3))-1)<1e-6);
+  assert.deepEqual([...normals.slice(18,21)],[0,1,0]);
+  assert.deepEqual([...normals.slice(6,9)],[0,0,1]);
+});
+
+test('signed zero on a symmetry plane does not split the smooth surface',()=>{
+  const a=[[0,0,0],[1,0,0],[0,1,0]], b=[[1,0,0],[-0,0,0],[0,-1,0.25]];
+  const {positions,normals}=renderBuffers({triangles:[a,b],center:[0,0,0],dimensions:[1,2,0.25]});
+  assert.equal(positions[12],0);
+  assert.deepEqual(normals.slice(0,3),normals.slice(12,15));
 });

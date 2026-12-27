@@ -10,11 +10,18 @@ export function checkModelSize(size, upload) {
     throw Error(upload ? 'Upload limit: 64 MiB' : 'Preview limit: 50 MiB');
 }
 
-// Measure every transformed vertex. Keep small meshes intact, then progressively
-// cluster nearby vertices for drawing only. A cell uses its first real vertex.
-export function meshBuilder(measureOnly = false) {
+// Measure every vertex. The Canvas fallback and multi-file assemblies share
+// a bounded mesh, while WebGL can also use the original faces.
+export function meshBuilder(measureOnly = false, fullDetail = false) {
   const min = [Infinity,Infinity,Infinity], max = [-Infinity,-Infinity,-Infinity];
   let triangles = [], count = 0, step = 0;
+  const chunks = [];
+  function retain(face) {
+    let offset = ((count-1) % ASSEMBLY_TRIANGLES)*9;
+    if (!offset) chunks.push(new Float64Array(ASSEMBLY_TRIANGLES*9));
+    const chunk = chunks.at(-1);
+    for (const vertex of face) for (const x of vertex) chunk[offset++]=x;
+  }
   const cells = new Map(), faces = new Set();
   function cell(x) {
     const index = Math.round(x / step);
@@ -42,6 +49,11 @@ export function meshBuilder(measureOnly = false) {
       max[i] = Math.max(max[i],p[i]);
     }
     if (measureOnly) return;
+    if (fullDetail && count>ASSEMBLY_TRIANGLES) {
+      // Keep the original coordinates separately from the bounded Canvas fallback.
+      if (!chunks.length) chunks.push(new Float64Array(triangles.flat(2)));
+      retain(triangle);
+    }
     if (step) cluster(triangle);
     else triangles.push(triangle);
     while (triangles.length > ASSEMBLY_TRIANGLES) {
@@ -66,10 +78,71 @@ export function meshBuilder(measureOnly = false) {
     const center = min.map((x,i) => x+dimensions[i]/2);
     const mesh = {triangles, dimensions, center};
     if (!measureOnly && count > ASSEMBLY_TRIANGLES) mesh.sourceTriangles = count;
-    if (!triangles.length) mesh.previewError = measureOnly ? 'Preview limit: 50 MiB.' : 'Too much detail to draw.';
+    if (chunks.length) {
+      cells.clear();
+      faces.clear();
+      mesh.detail = renderBuffers(mesh,chunks);
+    }
+    if (!triangles.length && !mesh.detail) mesh.previewError = measureOnly ? 'Preview limit: 50 MiB.' : 'Too much detail to draw.';
     return mesh;
   }
   return {add, finish};
+}
+
+// Centre in double precision before converting to GPU coordinates. A common
+// unit span keeps the depth range tight even for off-origin or tiny parts.
+export function renderBuffers({triangles,center,dimensions,sourceTriangles},chunks) {
+  const span=Math.hypot(...dimensions);
+  const count=chunks ? sourceTriangles : triangles.length;
+  const positions=new Float32Array(count*9);
+  let offset=0;
+  for (const chunk of chunks ?? [triangles.flat(2)]) {
+    const length=Math.min(chunk.length,positions.length-offset);
+    // Signed zero must hash to the same corner for smoothing and selection.
+    for (let i=0;i<length;i++) positions[offset++]=Math.fround((chunk[i]-center[i%3])/span) || 0;
+  }
+  if (chunks) chunks.length=0;
+  return {positions,normals:creaseNormals(positions)};
+}
+
+// Average only coincident corners within 40 degrees. Bound the search for
+// malformed files with hundreds of thousands of faces sharing a vertex.
+function creaseNormals(p) {
+  const vertices=p.length/3, bits=new Uint32Array(p.buffer);
+  const heads=new Int32Array(2**Math.ceil(Math.log2(vertices))).fill(-1);
+  const links=new Int32Array(vertices), face=new Float32Array(vertices);
+  const normals=new Float32Array(p.length), cutoff=Math.cos(40*Math.PI/180);
+  function bucket(i) {
+    const hash=Math.imul(bits[i],73856093)^Math.imul(bits[i+1],19349663)^Math.imul(bits[i+2],83492791);
+    return (hash^(hash>>>16)) & (heads.length-1);
+  }
+  for (let i=0;i<p.length;i+=9) {
+    const x=p[i+3]-p[i], y=p[i+4]-p[i+1], z=p[i+5]-p[i+2];
+    const u=p[i+6]-p[i], v=p[i+7]-p[i+1], w=p[i+8]-p[i+2];
+    const a=y*w-z*v, b=z*u-x*w, c=x*v-y*u, length=Math.sqrt(a*a+b*b+c*c)||1;
+    face[i/3]=a/length;
+    face[i/3+1]=b/length;
+    face[i/3+2]=c/length;
+    for (let j=i;j<i+9;j+=3) {
+      const key=bucket(j);
+      links[j/3]=heads[key];
+      heads[key]=j;
+    }
+  }
+  for (let i=0;i<p.length;i+=3) {
+    const f=Math.floor(i/9)*3, x=face[f], y=face[f+1], z=face[f+2];
+    let a=0,b=0,c=0,remaining=128;
+    for (let j=heads[bucket(i)];j>=0 && remaining>0;j=links[j/3],remaining--) {
+      if (p[i]!==p[j] || p[i+1]!==p[j+1] || p[i+2]!==p[j+2]) continue;
+      const g=Math.floor(j/9)*3, u=face[g],v=face[g+1],w=face[g+2];
+      if (x*u+y*v+z*w>cutoff) { a+=u; b+=v; c+=w; }
+    }
+    const length=Math.sqrt(a*a+b*b+c*c);
+    normals[i]=length ? a/length : x;
+    normals[i+1]=length ? b/length : y;
+    normals[i+2]=length ? c/length : z;
+  }
+  return normals;
 }
 
 export function compareBounds(actual, declared, partOnly=false) {
@@ -87,7 +160,8 @@ export function printerFit(dimensions, build) {
   return orientations.find(order => order.every((axis,i) => dimensions[axis]<=build[i])) ?? null;
 }
 
-export function assemble(meshes) {
+export function assemble(meshes,names=[]) {
+  if (meshes.some(mesh=>!mesh.triangles.length)) throw Error('Too much detail to draw.');
   if (meshes.reduce((n,m)=>n+m.triangles.length,0)>ASSEMBLY_TRIANGLES) {
     throw Error('Assembly limit: 50,000 triangles');
   }
@@ -106,6 +180,9 @@ export function assemble(meshes) {
   const span=Math.hypot(...dimensions);
   if (!span || !Number.isFinite(span)) throw Error('Invalid assembly bounds');
   const result = {triangles, dimensions, center:min.map((n,i)=>n+dimensions[i]/2)};
+  if (meshes.length>1) result.pieces=meshes.map((mesh,i)=>({
+    count:mesh.triangles.length,name:names[i],dimensions:mesh.dimensions,
+  }));
   if (meshes.some(mesh=>mesh.sourceTriangles))
     result.sourceTriangles = meshes.reduce((n,m)=>n+(m.sourceTriangles ?? m.triangles.length),0);
   return result;
@@ -131,7 +208,7 @@ function unavailable(message) {
 // Exact vertex identity avoids sealing small gaps by rounding. Each directed
 // triangle (a,b,c) contributes b→c to the fan around a, and cyclically for b,c.
 export function checkMesh({triangles,center,sourceTriangles}) {
-  if (sourceTriangles) return unavailable('Mesh checks require a full-detail preview.');
+  if (sourceTriangles) return unavailable('Mesh checks are limited to 50,000 source triangles.');
   if (!triangles.length) return unavailable('No triangles.');
   const vertices=new Map(), fans=[], edges=new Map();
   function index(v) {

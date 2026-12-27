@@ -499,7 +499,7 @@ function parseModelXml(modelBytes, totals, primary) {
         check(!objects.has(id), `Duplicate 3MF object id: ${id}`);
         const type = getAttr(attrs, 'type') ?? 'model';
         check(OBJECT_TYPES.has(type), `Invalid 3MF object type: ${type}`);
-        currentObject = { id, type, mesh: null, components: null };
+        currentObject = { id, type, name: getAttr(attrs,'name')?.trim().slice(0,100), mesh: null, components: null };
         objects.set(id, currentObject);
       } else skip(); // Ignore non-geometric resources such as basematerials or color groups.
       return;
@@ -580,9 +580,10 @@ function parseModelXml(modelBytes, totals, primary) {
   return { unitScale, objects, buildItems };
 }
 
-function buildGeometry(primary, models, measureOnly) {
+function buildGeometry(primary, models, measureOnly, fullDetail) {
   const {unitScale, buildItems} = primary;
-  const mesh = meshBuilder(measureOnly);
+  const mesh = meshBuilder(measureOnly, fullDetail);
+  const pieces = [];
   let emitted = 0, instances = 0;
   const visiting = new Set();
 
@@ -595,7 +596,7 @@ function buildGeometry(primary, models, measureOnly) {
     ];
   }
 
-  function emitObject(model, objectId, matrix, depth) {
+  function emitObject(model, objectId, matrix, depth, parentName) {
     check(depth <= MAX_COMPONENT_DEPTH, '3MF component nesting limit exceeded');
     const obj = model.objects.get(objectId);
     check(obj, `Missing 3MF object id: ${objectId}`);
@@ -609,7 +610,7 @@ function buildGeometry(primary, models, measureOnly) {
         check(obj.components.length, 'Empty 3MF component list');
         for (const comp of obj.components) {
           const source = comp.path ? models.get(comp.path) : model;
-          emitObject(source, comp.objectId, multiplyMatrix(comp.transform, matrix), depth + 1);
+          emitObject(source, comp.objectId, multiplyMatrix(comp.transform, matrix), depth + 1, obj.name || parentName);
         }
       } else if (obj.mesh) {
         check(obj.mesh.triangles.length, 'Empty 3MF mesh');
@@ -619,6 +620,7 @@ function buildGeometry(primary, models, measureOnly) {
         check(++instances <= MAX_BUILD_ITEMS, '3MF instance limit exceeded');
         emitted += indices.length / 3;
         check(emitted <= MAX_TRIANGLES, '3MF expanded triangle limit exceeded');
+        pieces.push({count:indices.length/3,name:obj.name || parentName});
         for (let i = 0; i < indices.length; i += 3) {
           const p0 = transformVertex(vertices, indices[i], matrix);
           const p1 = transformVertex(vertices, indices[i + 1], matrix);
@@ -635,10 +637,12 @@ function buildGeometry(primary, models, measureOnly) {
 
   for (const item of buildItems) emitObject(primary, item.objectId, item.transform, 0);
   check(emitted, '3MF contains no build geometry');
-  return {...mesh.finish(), buildItems:buildItems.length};
+  const result = {...mesh.finish(), buildItems:buildItems.length};
+  if (fullDetail && pieces.length>1) result.pieces=pieces;
+  return result;
 }
 
-export async function parse3MF(file, measureOnly = false) {
+export async function parse3MF(file, measureOnly = false, fullDetail = false) {
   check(file instanceof Blob && typeof file.size === 'number' && typeof file.slice === 'function', 'Expected a 3MF File');
   checkModelSize(file.size, measureOnly);
 
@@ -671,5 +675,5 @@ export async function parse3MF(file, measureOnly = false) {
   for (const model of models.values()) {
     check(model.unitScale === primary.unitScale, 'Unsupported mixed 3MF model units');
   }
-  return buildGeometry(primary, models, measureOnly);
+  return buildGeometry(primary, models, measureOnly, fullDetail);
 }
