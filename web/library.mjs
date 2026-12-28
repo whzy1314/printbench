@@ -3,12 +3,13 @@ import {loadMesh} from './preview.mjs';
 import {drawThumbnail, COLORS} from './viewer.mjs';
 
 const favoritesKey='printbench.favorites.v1';
+const printPassed='Printed & Passed';
 
-function checkState(p) {
+export function checkState(p) {
   const physical=p.latest_attempt ? p.latest_attempt.result : p.status.physical;
-  const checks=[physical,p.status.mesh,p.status.slicer];
-  if(checks.includes('failed')) return 'failed';
-  return checks.every(value=>value==='passed')?'passed':'pending';
+  // Missing digital evidence isn't a reason to repeat a successful print.
+  if([physical,p.status.mesh,p.status.slicer].includes('failed')) return 'failed';
+  return physical==='passed'?'passed':'pending';
 }
 
 const needsTesting=p=>checkState(p)!=='passed';
@@ -94,15 +95,17 @@ function projectCard(p,favorites,toggle,enqueue){
   const [label,glyph]={
     failed:['Failed check','circle-x'],
     pending:['Needs testing','circle-dashed'],
-    passed:['Checks passed','circle-check']
+    passed:[printPassed,'circle-check']
   }[state];
   const tag=el('span',label,'check-summary '+state);
   tag.prepend(icon(glyph,15));
-  tag.title=['mesh','slicer','physical'].map(key=>key+' · '+p.status[key]).join(', ');
+  const digital=`Mesh: ${p.status.mesh} · Slicer: ${p.status.slicer}`;
+  tag.title=`Published: ${digital} · Physical: ${p.status.physical}`;
+  dimensions.append(el('span',digital,'check-details'));
   if(p.latest_attempt){
     const latest='Latest print · '+(p.latest_attempt.result||'unavailable');
-    tag.title+=' · '+latest;
-    dimensions.append(el('span',latest,'latest-print'));
+    tag.title+='. '+latest;
+    if(state!=='passed') dimensions.append(el('span',latest,'check-details'));
   }
   tag.setAttribute('aria-label',label+'. '+tag.title);
   const date=el('time',new Date(p.updated_at).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'}));
@@ -141,7 +144,7 @@ function dashboard(projects,favorites){
     ['All projects','boxes','/',projects.length],
     ['Favorites','star','/?favorites=1',projects.filter(p=>favorites.has(p.id)).length],
     ['Needs testing','flask-conical','/?needs=1',projects.filter(needsTesting).length],
-    ['Checks passed','circle-check','/?ready=1',projects.filter(p=>!needsTesting(p)).length]
+    [printPassed,'circle-check','/?ready=1',projects.filter(p=>!needsTesting(p)).length]
   ]){
     const item=link('',href,'panel');
     item.append(icon(glyph,20),el('span',name),el('strong',count));
@@ -279,7 +282,7 @@ export async function library(params,publishing){
   const flags={};
   const enabled=key=>flags[key].getAttribute('aria-pressed')==='true';
   const buttons=el('div',undefined,'flag-buttons');
-  for(const [key,text] of [['favorites','Favorites'],['needs','Needs testing'],['ready','Checks passed']]){
+  for(const [key,text] of [['favorites','Favorites'],['needs','Needs testing'],['ready',printPassed]]){
     const button=el('button',text);
     button.setAttribute('aria-pressed',String(params.get(key)==='1'));
     button.onclick=()=>{
