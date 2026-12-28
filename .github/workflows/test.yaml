@@ -15,7 +15,11 @@ jobs:
         with:
           node-version: 22
       - name: Python store, CLI and HTTP tests
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          fi
+          python3 -m unittest discover -s tests -v
       - name: JavaScript unit tests
         run: |
           node --check web/app.js
@@ -38,3 +42,92 @@ jobs:
             tar -xzf "$archive" linux-amd64/helm
           )
           PATH="$RUNNER_TEMP/linux-amd64:$PATH" "$RUNNER_TEMP/helm-env/bin/python" -m unittest discover -s tests/deployment -v
+
+  publish:
+    needs: tests
+    if: >-
+      success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.repository == 'whzy1314/printbench' && !github.event.deleted
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-image.yaml
+
+  promote:
+    needs: publish
+    if: >-
+      success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.repository == 'whzy1314/printbench' && !github.event.deleted && vars.IMAGE_PROMOTION_PAUSED != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: printbench-image-promotion
+      queue: max # An out-of-order older run must not replace an already queued run.
+    permissions:
+      contents: write
+    steps:
+      - name: Advance the verified image pointer
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PUSH_DELETED: ${{ github.event.deleted == true }}
+        run: |
+          if [ "$GITHUB_REPOSITORY" != whzy1314/printbench ] || [ "$GITHUB_REF" != refs/heads/main ] ||
+             [ "$PUSH_DELETED" != false ]; then
+            echo 'Promote only from whzy1314/printbench main, not a deletion.' >&2
+            exit 1
+          fi
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          target=refs/heads/deploy/image
+          temp=$(mktemp -d "$RUNNER_TEMP/printbench-release.XXXXXX")
+          trap 'rm -rf -- "$temp"' EXIT
+          cd "$temp"
+          git init -q --bare --template=
+          git fetch --no-tags --depth=1 "$remote" "$target"
+          base=$(git rev-parse FETCH_HEAD)
+          [[ "$(git ls-tree --format='%(objectmode) %(path)' "$base")" == '100644 release.json' ]]
+          current=$(git cat-file blob "$base:release.json" | python3 -c '
+          import json, re, sys
+          fields = json.load(sys.stdin, object_pairs_hook=tuple)
+          if not isinstance(fields, tuple) or sorted(k for k, _ in fields) != ["imageDigest", "sourceSha"]:
+              sys.exit("Invalid release.json keys")
+          record = dict(fields)
+          for key, pattern in (("sourceSha", "[0-9a-f]{40}"), ("imageDigest", "sha256:[0-9a-f]{64}")):
+              if not isinstance(record[key], str) or not re.fullmatch(pattern, record[key]):
+                  sys.exit("Invalid release.json value")
+          print(record["sourceSha"])
+          ')
+          if [[ "$current" == "$GITHUB_SHA" ]]; then
+            echo 'This source commit is already promoted.'
+            exit 0
+          fi
+          blob=$(jq -n --arg sourceSha "$GITHUB_SHA" --arg imageDigest "$IMAGE_DIGEST" \
+            '{sourceSha: $sourceSha, imageDigest: $imageDigest}' | git hash-object -w --stdin)
+          tree=$(printf '100644 blob %s\trelease.json\n' "$blob" | git mktree)
+          commit=$(git -c user.name=whzy1314 -c user.email=whzy1314@users.noreply.github.com \
+            commit-tree "$tree" -p "$base" -m "Promote image for $GITHUB_SHA")
+
+          # Check the advertised parent so a normal push cannot recreate a deleted branch.
+          cat > pre-push <<'HOOK'
+          #!/usr/bin/env bash
+          read -r local_ref local_oid remote_ref remote_oid
+          [[ "$remote_ref" == refs/heads/deploy/image && "$remote_oid" == "$RELEASE_HEAD" ]]
+          HOOK
+          chmod +x pre-push
+          basic=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          export GIT_HEADER="AUTHORIZATION: basic $basic"
+          unset GITHUB_TOKEN basic
+          main=$(git ls-remote --exit-code "$remote" refs/heads/main)
+          if [[ "$main" != "$GITHUB_SHA"$'\t'refs/heads/main ]]; then
+            echo 'A newer main commit is current; skipping promotion.'
+            exit 0
+          fi
+          RELEASE_HEAD="$base" git -c core.hooksPath="$temp" -c http.followRedirects=false \
+            --config-env="http.$remote.extraHeader=GIT_HEADER" \
+            push "$remote" "$commit:$target"
+          readback=$(git ls-remote --exit-code "$remote" "$target")
+          [[ "$readback" == "$commit"$'\t'"$target" ]]
+          printf 'Promoted %s at %s\n' "$GITHUB_SHA" "$commit"
