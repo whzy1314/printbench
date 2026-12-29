@@ -164,3 +164,64 @@
   .report-pair { gap:8px; grid-template-columns:repeat(2,minmax(225px,1fr)); overflow-x:auto }
   .report-pair .report-body { padding:12px }
 }
+
+/* Latest physical result card & mobile print recording */
+.print-overview-body { display:grid; gap:6px; margin-top:4px }
+.print-overview-row { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap }
+.print-overview-row time { font-size:12px; color:var(--muted) }
+.print-overview-meta { font-size:12px; color:var(--muted); margin:0 }
+.print-overview-feedback {
+  font-size:13px; margin:2px 0 0; overflow-wrap:anywhere;
+  display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden;
+}
+.print-overview-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-top:12px }
+.print-overview .tools-error, .print-history .tools-error, .record-dialog .tools-error {
+  color:var(--danger); font-size:13px; margin:8px 0 0;
+}
+.record-dialog {
+  overflow-wrap:anywhere; width:min(94vw,540px); max-height:90dvh; padding:20px; overflow-y:auto;
+  color:var(--text); background:var(--surface); border:1px solid var(--line); border-radius:16px;
+}
+.record-head { display:flex; align-items:flex-start; justify-content:space-between; gap:12px }
+.record-head h2 { display:flex; align-items:center; gap:8px; margin:0 0 4px; font-size:17px }
+.record-head h2 svg { color:var(--accent) }
+.record-close { border:0; background:transparent; color:var(--muted); padding:6px; min-height:32px; flex-shrink:0 }
+.record-form fieldset { display:grid; gap:14px; border:0; padding:0; margin:14px 0 0; min-width:0 }
+.record-form label, .record-field { display:grid; gap:6px; font-size:13px; min-width:0 }
+.record-form :is(input,textarea,select) { width:100%; font-size:14px }
+.record-outcome { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px }
+.record-outcome button { min-height:44px; font-weight:600 }
+.record-outcome .outcome-passed[aria-pressed=true] {
+  color:var(--accent); border-color:var(--accent); background:color-mix(in srgb,var(--accent) 12%,var(--surface));
+}
+.record-outcome .outcome-failed[aria-pressed=true] {
+  color:var(--danger); border-color:var(--danger); background:color-mix(in srgb,var(--danger) 12%,var(--surface));
+}
+.record-printers { display:flex; flex-wrap:wrap; gap:6px; margin-top:-7px }
+.record-printers button { min-height:32px; padding:5px 10px; font-size:12px }
+.record-printers button[aria-pressed=true] { color:var(--accent); border-color:var(--accent); background:var(--wash) }
+.record-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px }
+.record-pickers { display:flex; flex-wrap:wrap; gap:8px }
+.record-pickers button { flex:1 1 140px; min-height:42px }
+.record-attachments { display:grid; gap:8px; margin-top:2px }
+.record-attachments:empty { display:none }
+.record-attachment {
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto auto; align-items:center; gap:10px;
+  padding:8px 10px; background:var(--surface-2); border-radius:8px; font-size:12px;
+}
+.record-attachment span { overflow-wrap:anywhere }
+.record-thumb { width:40px; height:40px; object-fit:cover; border-radius:6px; background:var(--surface) }
+.record-remove { border:0; background:transparent; color:var(--muted); padding:6px; min-height:30px }
+.record-actions {
+  display:flex; justify-content:flex-end; gap:10px; flex-wrap:wrap;
+  margin-top:16px; padding-top:14px; border-top:1px solid var(--line);
+}
+@media (max-width:740px) {
+  .print-overview-actions .primary { width:100% }
+  .record-dialog {
+    margin:auto 0 0; width:100%; max-width:100%; max-height:92dvh;
+    border-radius:18px 18px 0 0; padding:16px;
+  }
+  .record-form :is(input,textarea,select) { font-size:16px }
+  .record-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding-bottom:env(safe-area-inset-bottom) }
+}

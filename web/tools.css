@@ -144,6 +144,14 @@
 .upload-list button { padding: 6px 8px; text-align: left; justify-self: start; border-color: transparent; }
 .upload-list span { padding-left: 8px; }
 .upload-list button:last-child { color: var(--muted); }
+.upload-actions { display: flex; }
+.upload-changes { margin-block: 18px; padding-top: 16px; border-top: 1px solid var(--line); font-size: 13px; }
+.upload-changes ul { margin-block: 10px; padding: 0; max-height: 240px; overflow-y: auto; }
+.upload-changes li { display: flex; align-items: center; gap: 8px; padding-block: 5px; }
+.upload-changes b { flex: 0 0 6em; }
+.upload-changes button { margin-left: auto; padding: 4px 8px; }
+.upload-changes details { padding-block: 4px; }
+.upload-changes p { white-space: pre-wrap; }
 .restore-form { grid-column: 1/-1; }
 @media (max-width: 740px) {
   .upload-layout.has-files { grid-template-columns: minmax(0,1fr); }

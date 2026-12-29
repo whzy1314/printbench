@@ -24,6 +24,10 @@ def state_tag(data):
     return hashlib.sha256(data).hexdigest()[:32]
 
 
+def project_state(index, data):
+    return state_tag(data), {k:index[k] for k in ('current','archived','recommended') if k in index}
+
+
 def encoded(value, *, compact=False):
     data = (json.dumps(value, indent=None if compact else 2, separators=(',', ':') if compact else None,
                        ensure_ascii=False, allow_nan=False) + '\n').encode()
@@ -55,7 +59,7 @@ def verified_file(fd, entries, name):
     return data, entry
 
 
-def install_record(pfd, parent, key, content, manifest_bytes, index_bytes, *, ancestor=None):
+def install_record(pfd, parent, key, content, manifest_bytes, index_bytes, *, ancestor=None, reuse=None):
     """Install immutable files before publishing the pointer, under the writer lock."""
     try:
         os.stat(key, dir_fd=parent, follow_symlinks=False)
@@ -69,7 +73,17 @@ def install_record(pfd, parent, key, content, manifest_bytes, index_bytes, *, an
     try:
         with child_directory(parent, stage) as staging:
             for name, data in content.items():
-                write_bytes(staging, name, data)
+                if data is None:
+                    from .integrity import check_file
+                    with child_directory(parent, reuse['revision']) as original:
+                        entry = next(a for a in reuse['artifacts'] if a['name'] == name)
+                        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=staging)
+                        with os.fdopen(fd, 'wb') as output:
+                            check_file(original, entry, output)
+                            output.flush()
+                            os.fsync(output)
+                else:
+                    write_bytes(staging, name, data)
             write_bytes(staging, 'manifest.json', manifest_bytes)
             os.fsync(staging)
         os.rename(stage, key, src_dir_fd=parent, dst_dir_fd=parent)
@@ -114,16 +128,19 @@ class Store:
             identifier(rev)
         if len(set(revisions)) != len(revisions) or index.get('current') not in revisions:
             raise BenchError('Invalid current revision pointer')
-        attempts = index.get('attempts', {})
-        if not isinstance(attempts, dict) or set(attempts) - set(revisions):
-            raise BenchError('Invalid attempt index')
-        for ids in attempts.values():
-            if not isinstance(ids, list):
-                raise BenchError('Invalid attempt list')
-            for attempt in ids:
-                identifier(attempt)
-            if len(set(ids)) != len(ids):
-                raise BenchError('Duplicate attempt ID')
+        if 'recommended' in index and index['recommended'] not in revisions:
+            raise BenchError('Invalid recommended revision')
+        for kind in ('attempts', 'annotations'):
+            records = index.get(kind, {})
+            if not isinstance(records, dict) or set(records) - set(revisions):
+                raise BenchError('Invalid record index')
+            for ids in records.values():
+                if not isinstance(ids, list):
+                    raise BenchError('Invalid record list')
+                for key in ids:
+                    identifier(key)
+                if len(set(ids)) != len(ids):
+                    raise BenchError('Duplicate record ID')
         if 'version' not in index and 'archived' not in index:
             index['archived'] = False
         elif (type(index.get('archived')) is not bool or not isinstance(index.get('version'), str)
@@ -141,26 +158,46 @@ class Store:
         identifier(project)
         with directory(self.root) as root, child_directory(root, project) as pfd:
             index, data = self._index(pfd, project)
-            return state_tag(data), {key:index[key] for key in ('current','archived')}
+            return project_state(index, data)
 
     def set_archived(self, project, archived, expected):
+        return self._change_state(project, expected, archived=archived)
+
+    def recommend(self, project, revision, expected, *, remove=False):
+        return self._change_state(project, expected, revision=identifier(revision), remove=remove)
+
+    def _change_state(self, project, expected, *, archived=None, revision=None, remove=False):
         identifier(project)
         with self._writer() as root, child_directory(root, project) as pfd:
             index, data = self._index(pfd, project)
             if state_tag(data) != expected:
                 raise StateChanged('Project state changed')
-            if index['archived'] == archived:
-                raise BenchError('Project is already in that state')
-            index.update(version=uuid.uuid4().hex, archived=archived)
+            if archived is not None:
+                if index['archived'] == archived:
+                    raise BenchError('Project is already in that state')
+                index['archived'] = archived
+            elif index['archived']:
+                raise BenchError('Cannot change an archived recommendation')
+            elif remove:
+                if index.get('recommended') != revision:
+                    raise BenchError('This revision is not recommended')
+                del index['recommended']
+            else:
+                self._manifest(pfd, project, index, revision)
+                index['recommended'] = revision
+            index['version'] = uuid.uuid4().hex
             data = encoded(index, compact=True)
             replace_index(pfd, data)
-            return state_tag(data), {key:index[key] for key in ('current','archived')}
+            return project_state(index, data)
 
     def history(self, project):
         identifier(project)
         with directory(self.root) as root, child_directory(root, project) as pfd:
             index = self._visible_index(pfd, project)
-            return {key:index[key] for key in ('current','revisions')}
+            history = {k:index[k] for k in ('current','revisions','recommended') if k in index}
+            if index.get('annotations'):
+                history['annotation_counts'] = {rev:len(ids) for rev,ids in index['annotations'].items()}
+            return history
 
     def get(self, project, revision=None):
         identifier(project)
@@ -215,6 +252,14 @@ class Store:
         from .attempts import read_attempts
         return read_attempts(self, project, revision)
 
+    def annotations(self, project, revision):
+        from .attempts import read_annotations
+        return read_annotations(self, project, revision)
+
+    def annotate(self, project, revision, spec, expected):
+        from .attempts import record
+        return record(self, project, revision, spec, {}, expected, kind='annotations')
+
     def attempt_page(self, project, revision, before=None):
         from .attempts import read_page
         return read_page(self, project, revision, before)
@@ -255,9 +300,13 @@ class Store:
         manifest['artifacts'] = [
             {'name':name, 'bytes':len(data), 'sha256':hashlib.sha256(data).hexdigest(),
              'provenance':{'source_directory':source, 'source_name':name}}
-            for name,data in content.items()]
-        manifest_bytes = encoded(manifest)
+            for name,data in content.items() if data is not None]
+        inherit = len(manifest['artifacts']) != len(content)
         create = expected in (None, '*')
+        if inherit and create:
+            raise BenchError('Reusing files requires a current revision and matching project state')
+        if not inherit:
+            manifest_bytes = encoded(manifest)
         with self._writer(create=create) as root:
             with child_directory(root, project, create=create) as pfd:
                 try:
@@ -273,11 +322,25 @@ class Store:
                     raise BenchError('Archived project must be restored before publication')
                 if revision in index['revisions']:
                     raise BenchError('Duplicate revision; publish a new revision ID')
+                reuse = None
+                if inherit:
+                    from .integrity import revision_manifest
+                    with child_directory(pfd, 'revisions') as revs, child_directory(revs, index['current']) as rfd:
+                        _, reuse = revision_manifest(rfd, project, index['current'])
+                    for item in reuse['artifacts']:
+                        item['provenance']['reused_from'] = index['current']
+                    entries = {item['name']:item for item in reuse['artifacts'] + manifest['artifacts']}
+                    if any(name not in entries for name in spec['artifacts']):
+                        raise BenchError('File missing from current revision')
+                    manifest['artifacts'] = [entries[name] for name in spec['artifacts']]
+                    if sum(item['bytes'] for item in manifest['artifacts']) > MAX_TOTAL:
+                        raise BenchError('Total artifacts exceed 256 MiB')
+                    manifest_bytes = encoded(manifest)
                 index['revisions'].append(revision)
                 index['current'] = revision
                 index['version'] = uuid.uuid4().hex
                 index_bytes = encoded(index, compact=True)
                 with child_directory(pfd, 'revisions', create=True) as revs:
-                    install_record(pfd, revs, revision, content, manifest_bytes, index_bytes)
+                    install_record(pfd, revs, revision, content, manifest_bytes, index_bytes, reuse=reuse)
                     os.fsync(root)
         return manifest

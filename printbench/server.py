@@ -21,6 +21,7 @@ STATIC = {'/':('index.html','text/html; charset=utf-8'),
           '/pieces.mjs':('pieces.mjs','text/javascript; charset=utf-8'),
           '/three.mjs':('three.mjs','text/javascript; charset=utf-8'),
           '/preview.mjs':('preview.mjs','text/javascript; charset=utf-8'),
+          '/annotations.mjs':('annotations.mjs','text/javascript; charset=utf-8'),
           '/comparison.mjs':('comparison.mjs','text/javascript; charset=utf-8'),
           '/preview.css':('preview.css','text/css; charset=utf-8'),
           '/api.mjs':('api.mjs','text/javascript; charset=utf-8'),
@@ -149,6 +150,8 @@ def make_server(store, port=8765, *, host=None, management_token_file=None, mana
                 elif (len(parts) in (6, 7) and parts[:2] == ['api','projects']
                       and parts[3] == 'revisions' and parts[5] == 'attempt-pages'):
                     result = store.attempt_page(parts[2], parts[4], parts[6] if len(parts) == 7 else None)
+                elif len(parts) == 6 and parts[:2] == ['api','projects'] and parts[3] == 'revisions' and parts[5] == 'annotations':
+                    result = store.annotations(parts[2], parts[4])
                 elif len(parts) == 6 and parts[:2] == ['api','projects'] and parts[3] == 'revisions' and parts[5] == 'attempts':
                     result = store.attempts(parts[2],parts[4])
                 elif len(parts) == 7 and parts[:2] == ['api','projects'] and parts[3] == 'revisions' and parts[5] == 'attempts':

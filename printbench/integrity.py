@@ -6,7 +6,7 @@ import hashlib
 import os
 import stat
 
-from .attempts import read_attempt
+from .attempts import read_annotation, read_attempt
 from .common import (BenchError, MAX_FILE, MAX_JSON, child_directory, decode_json,
                      directory, identifier, read_bytes, validate_file_entry, validate_spec)
 from .store import MAX_TOTAL
@@ -26,6 +26,8 @@ def revision_manifest(fd, project, revision):
         if (not isinstance(source, dict) or source.get('source_name') != entry['name']
                 or not isinstance(source.get('source_directory'), str)):
             raise BenchError('Invalid artifact provenance')
+        if 'reused_from' in source:
+            identifier(source['reused_from'])
     spec = {key: value for key, value in record.items() if key != 'schema'}
     spec['artifacts'] = [entry['name'] for entry in entries]
     validate_spec(spec)
@@ -60,7 +62,7 @@ def check_file(fd, entry, destination=None):
 def verify(store):
     """Inspect every committed record under a shared lock. Never follow unindexed entries."""
     issues = []
-    counts = dict(projects=0, archived=0, revisions=0, attempts=0, files=0)
+    counts = dict(projects=0, archived=0, revisions=0, attempts=0, annotations=0, files=0)
 
     def issue(path, message):
         # Non-UTF-8 filenames should be diagnosable in a valid JSON response.
@@ -97,14 +99,18 @@ def verify(store):
                         _, manifest = revision_manifest(fd, project, rev)
                         files(fd, name, manifest['artifacts'])
 
-    def reports(parent, folder, project, rev, ids):
+    def records(parent, folder, project, rev, ids, kind, models):
         unexpected(parent, folder, ids)
-        for attempt in ids:
-            counts['attempts'] += 1
-            name = f'{folder}/{attempt}'
-            with inspecting(name), child_directory(parent, attempt) as fd:
+        for key in ids:
+            counts[kind] += 1
+            name = f'{folder}/{key}'
+            with inspecting(name), child_directory(parent, key) as fd:
                 with inspecting(name + '/manifest.json'):
-                    report = read_attempt(fd, project, rev, attempt)
+                    if kind == 'annotations':
+                        read_annotation(fd, project, rev, key, models)
+                        unexpected(fd, name, {'manifest.json'})
+                        continue
+                    report = read_attempt(fd, project, rev, key)
                     if datetime.fromisoformat(report['recorded_at']).tzinfo is None:
                         raise BenchError('Missing time zone in report timestamp')
                     entries = report['attachments']
@@ -112,19 +118,23 @@ def verify(store):
                         raise BenchError('Attachments exceed 64 MiB')
                     files(fd, name, entries)
 
-    def attempts(pfd, project, index):
-        path = f'{project}/attempts'
-        by_revision = index.get('attempts', {})
-        if not by_revision and 'attempts' not in os.listdir(pfd):
+    def inspect_records(pfd, project, index, kind):
+        path = f'{project}/{kind}'
+        by_revision = index.get(kind, {})
+        if not by_revision and kind not in os.listdir(pfd):
             return
-        with inspecting(path), child_directory(pfd, 'attempts') as history:
-            # An unsuccessful first attempt can leave an empty per-revision directory.
+        with inspecting(path), child_directory(pfd, kind) as history:
+            # An unsuccessful first record can leave an empty per-revision directory.
             revisions = set(index['revisions'])
             unexpected(history, path, revisions)
             for rev in sorted(set(by_revision) | (set(os.listdir(history)) & revisions)):
                 folder = f'{path}/{rev}'
                 with inspecting(folder), child_directory(history, rev) as parent:
-                    reports(parent, folder, project, rev, by_revision.get(rev, []))
+                    models = None
+                    if kind == 'annotations':
+                        manifest = store._manifest(pfd, project, index, rev)
+                        models = {a['name'] for a in manifest['artifacts']}
+                    records(parent, folder, project, rev, by_revision.get(rev, []), kind, models)
 
     with inspecting('.'), directory(store.root) as root:
         # Writers use the matching exclusive lock. Never report a live stage as an orphan.
@@ -134,11 +144,12 @@ def verify(store):
             raise BenchError('Library busy, verify when writers are idle') from None
         for project in sorted(os.listdir(root)):
             with inspecting(project), child_directory(root, identifier(project)) as pfd:
-                unexpected(pfd, project, {'project.json', 'revisions', 'attempts'})
+                unexpected(pfd, project, {'project.json', 'revisions', 'attempts', 'annotations'})
                 with inspecting(f'{project}/project.json'):
                     index, _ = store._index(pfd, project)
                     counts['projects'] += 1
                     counts['archived'] += int(index['archived'])
                     revisions(pfd, project, index['revisions'])
-                    attempts(pfd, project, index)
+                    inspect_records(pfd, project, index, 'attempts')
+                    inspect_records(pfd, project, index, 'annotations')
     return {'ok': not issues, **counts, 'issues': issues}

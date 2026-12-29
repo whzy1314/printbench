@@ -43,6 +43,8 @@ def summarize(pfd, project, index, terms):
 
     stl = preview('.stl')
     result = {key:p[key] for key in ('id','revision','name','dimensions_mm','status')}
+    if 'recommended' in index:
+        result['recommended'] = index['recommended']
     result.update(tags=tags, updated_at=updated, latest_attempt=latest,
                   thumbnail=p.get('thumbnail'), stl=stl, part_count=len(parts))
     if stl is None and (model := preview('.3mf')):

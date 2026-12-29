@@ -1,7 +1,7 @@
 import {renderPreview} from './preview.mjs';
 import {compareRevisions} from './comparison.mjs';
-import {printHistory, reportSelection} from './journal.mjs';
-import {app, el, link, enc, projectURL, fileURL, api, statuses, icon, copyText} from './api.mjs';
+import {printHistory, printPanels, reportSelection} from './journal.mjs';
+import {app, el, link, enc, projectURL, fileURL, api, statuses, icon, copyText, projectState, management, sameOrigin} from './api.mjs';
 
 const compareURL = (id, from, to) => projectURL(id, to) + '&compare=' + enc(from);
 const tabURL = (id, rev, tab) => projectURL(id, rev) + (tab === 'overview' ? '' : '&tab=' + enc(tab));
@@ -30,7 +30,8 @@ function revisionSelect(history, selected, title, onChange, exclude) {
   if (exclude) label.append(title);
   select.setAttribute('aria-label', title);
   for (const rev of [...history.revisions].reverse()) {
-    const option = el('option', rev + (rev === history.current ? ' · current' : ''));
+    const option = el('option', rev + (rev === history.current ? ' · current' : '') +
+      (rev === history.recommended ? ' · recommended' : ''));
     option.value = rev;
     option.selected = rev === selected;
     option.disabled = rev === exclude;
@@ -64,7 +65,7 @@ function box(title, symbol) {
   return section;
 }
 
-function overview(p) {
+function overview(p, latest) {
   const info = el('div', undefined, 'detail-info');
   const dimensions = box('Dimensions', 'ruler');
   dimensions.append(el('p', p.dimensions_mm.join(' × ') + ' mm', 'dimension-value'),
@@ -79,7 +80,7 @@ function overview(p) {
   requirements.append(list);
   const notes = box('Revision notes', 'notebook-pen');
   notes.append(el('p', p.notes, 'notes'));
-  info.append(dimensions, checks, requirements, notes);
+  info.append(dimensions, latest, checks, requirements, notes);
   return info;
 }
 
@@ -109,7 +110,10 @@ function files(p) {
     hash.append(el('code', a.sha256), copyButton('Copy SHA-256 for ' + a.name, () => a.sha256));
     source.append(el('summary', 'Source and SHA-256'),
       el('p', a.provenance.source_directory + '/' + a.provenance.source_name, 'provenance'), hash);
-    body.append(name, el('span', a.bytes.toLocaleString() + ' bytes', 'muted'), source);
+    body.append(name, el('span', a.bytes.toLocaleString() + ' bytes', 'muted'));
+    if (a.provenance.reused_from)
+      body.append(link('Reused from ' + a.provenance.reused_from, tabURL(p.id, a.provenance.reused_from, 'files'), 'check-details'));
+    body.append(source);
     const download = action('Download', 'download', name.href);
     download.setAttribute('aria-label', 'Download ' + a.name);
     download.download = a.name;
@@ -119,7 +123,24 @@ function files(p) {
   return section;
 }
 
-function timeline(p, history, read) {
+async function recommend(id, history, revision) {
+  const state = await projectState(id);
+  const stale = 'The project changed. Reload to review its revisions.';
+  if (state.current !== history.current || state.recommended !== history.recommended) throw Error(stale);
+  const remove = revision === history.recommended;
+  const path = management(id) + '/revisions/' + enc(revision) +
+    (remove ? '/unrecommend' : '/recommend');
+  const unknown = 'Could not confirm the recommendation. Reload to check it.';
+  const response = await fetch(path, {...sameOrigin, method:'POST',
+    headers:{'If-Match':state.etag}}).catch(() => null);
+  if (response?.status === 412) throw Error(stale);
+  const result = response?.ok && await response.json().catch(() => null);
+  if (result?.current !== history.current || result.recommended !== (remove ? undefined : revision))
+    throw Error(unknown);
+  location.reload();
+}
+
+function timeline(p, history, read, publishing) {
   const section = box('Revision timeline', 'history');
   const list = el('ol', undefined, 'revision-timeline');
   const selectedIndex = history.revisions.indexOf(p.revision);
@@ -129,6 +150,7 @@ function timeline(p, history, read) {
     const selected = rev === p.revision;
     const title = el('h3', rev);
     if (rev === history.current) title.append(el('span', 'Current', 'status passed'));
+    if (rev === history.recommended) title.append(el('span', 'Recommended', 'status'));
     if (selected) title.append(el('span', 'Viewing', 'status'));
     body.append(title);
     if (selected) {
@@ -136,7 +158,7 @@ function timeline(p, history, read) {
     } else {
       const notes = el('details'), text = el('p', undefined, 'notes');
       notes.append(el('summary', 'Revision notes'), text);
-      // History contains IDs only. Fetch notes on demand, even for very large projects.
+      // Fetch notes on demand, even for very large projects.
       let loading = false;
       notes.addEventListener('toggle', async () => {
         if (!notes.open || loading) return;
@@ -154,10 +176,29 @@ function timeline(p, history, read) {
       const url = older ? compareURL(p.id, rev, p.revision) : compareURL(p.id, p.revision, rev);
       actions.append(action('Open', 'external-link', projectURL(p.id, rev)), action('Compare', 'git-compare', url));
     }
+    if (publishing) {
+      const remove = rev === history.recommended;
+      const button = el('button', remove ? 'Remove recommendation' : 'Recommend');
+      button.setAttribute('aria-label', button.textContent + ' · ' + rev);
+      button.onclick = async () => {
+        const buttons = list.querySelectorAll('button');
+        buttons.forEach(b => b.disabled = true);
+        error.textContent = '';
+        try {
+          await recommend(p.id, history, rev);
+        } catch (e) {
+          error.textContent = e.message;
+          buttons.forEach(b => b.disabled = false);
+        }
+      };
+      actions.prepend(button);
+    }
     row.append(icon('git-commit-horizontal', 21), body, actions);
     list.append(row);
   }
-  section.append(list);
+  const error = el('p', '', 'tools-error');
+  error.setAttribute('role', 'alert');
+  section.append(error, list);
   return section;
 }
 
@@ -190,6 +231,9 @@ export async function detail(id, revision, compare, publishing) {
   title.append(bar);
   const tags = el('div', undefined, 'detail-tags');
   if (current !== history.current) tags.append(link('Historical revision · Open current', projectURL(id)));
+  if (history.recommended) tags.append(current === history.recommended
+    ? el('span', 'Recommended revision', 'status')
+    : link('Open recommended · ' + history.recommended, projectURL(id, history.recommended)));
   for (const tag of p.tags || []) tags.append(link('#' + tag, '/?tag=' + enc(tag)));
   if (tags.childElementCount) app.append(tags);
   const nav = el('nav', undefined, 'project-tabs');
@@ -202,12 +246,14 @@ export async function detail(id, revision, compare, publishing) {
   const workspace = el('div', undefined, 'project-workspace');
   const grid = el('div', undefined, 'detail-grid');
   const preview = el('section', undefined, 'panel detail-preview');
-  const info = overview(p), evidence = validation(p);
+  const prints = printPanels(p, publishing);
+  const info = overview(p, prints.overview), evidence = validation(p);
   grid.append(preview, info, evidence);
   workspace.append(grid);
   app.append(nav, workspace);
   const sections = new Map();
-  const create = {files: () => files(p), revisions: () => timeline(p, history, read), history: () => printHistory(p)};
+  const create = {files: () => files(p), revisions: () => timeline(p, history, read, publishing),
+    history: () => prints.history};
   let mounted = false;
   function showTab() {
     const key = new URLSearchParams(location.search).get('tab');
@@ -223,7 +269,7 @@ export async function detail(id, revision, compare, publishing) {
     evidence.hidden = active !== 'validation';
     if (!grid.hidden) {
       if (!mounted) {
-        renderPreview(preview, [p]);
+        renderPreview(preview, [p], publishing);
         mounted = true;
       }
       if (!evidence.hidden) {

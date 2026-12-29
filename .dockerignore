@@ -12,6 +12,7 @@
 !web/model-worker.mjs
 !web/preview.css
 !web/preview.mjs
+!web/annotations.mjs
 !web/comparison.mjs
 !web/api.mjs
 !web/library.mjs

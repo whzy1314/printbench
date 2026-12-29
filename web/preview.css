@@ -253,3 +253,40 @@
   .viewer-controls { gap: 1px }
   .mesh-preview .viewer-button:not(.parts-list button,.view-cube button,.viewer-swatches button) { min-width: min(34px,12cqw) }
 }
+
+.mesh-annotations { border-top: var(--viewer-line); padding: 10px 16px }
+.mesh-annotations > div:first-child, .mesh-annotations h3, .mesh-annotations form {
+  display: flex; align-items: center; gap: 8px;
+}
+.mesh-annotations > div:first-child { justify-content: space-between }
+.mesh-annotations h3 { font-size: 13px; font-weight: 550 }
+.mesh-annotations p { font-size: 12px }
+.mesh-annotations p:not(:empty) { margin-top: 6px }
+.mesh-annotations form { flex-wrap: wrap; margin-top: 6px }
+.mesh-annotations textarea { width: 100%; resize: vertical; font-size: 16px }
+.pin-list { max-height: 230px; overflow: auto }
+.pin-list button {
+  display: grid; grid-template-columns: auto minmax(0,1fr); gap: 3px 10px;
+  width: 100%; margin-top: 8px; text-align: left; outline-offset: -3px;
+}
+.pin-list strong { white-space: pre-wrap; font-weight: 500 }
+.pin-list small { color: var(--muted); grid-column: 2 }
+.pin-list span, .mesh-stage .model-pin {
+  display: grid; place-items: center; border-radius: 16px; min-width: 26px;
+  min-height: 26px; padding: 2px; font-size: 12px; font-weight: 650;
+  color: #fff; background: #132b39; border: 2px solid white;
+}
+.pin-list span { grid-row: span 2 }
+.pin-layer { position: absolute; inset: 0; overflow: clip; pointer-events: none }
+.mesh-stage .model-pin, .pin-cursor {
+  position: absolute; left: 0; top: 0; box-shadow: 0 1px 7px #071a2477;
+}
+.pin-layer:not([inert]) button { pointer-events: auto }
+.mesh-stage .model-pin:is(:hover,:focus-visible,[aria-pressed=true],.draft-pin), .pin-list [aria-pressed=true] span {
+  background: #ffb547; color: #132b39; z-index: 1;
+}
+.mesh-stage .draft-pin { font-size: 17px; line-height: 1 }
+.mesh-stage canvas.placing { cursor: crosshair }
+.mesh-preview:has(canvas.placing) .viewer-help { display: none }
+.mesh-preview:has(canvas.placing) .mesh-captions { padding-bottom: 12px }
+.pin-cursor { width: 12px; height: 12px; border-radius: 50%; border: 2px solid #132b39; background: #fff }

@@ -1,5 +1,6 @@
-import {assemble, ASSEMBLY_TRIANGLES, BOUNDS_TOLERANCE, checkMesh, compareBounds, printerFit, surfaceArea} from './geometry.mjs';
+import {assemble, ASSEMBLY_TRIANGLES, BOUNDS_TOLERANCE, checkMesh, checkModelSize, compareBounds, printerFit, surfaceArea} from './geometry.mjs';
 import {COLORS, MATERIALS, MAX_PREVIEW_BYTES, parseModel, STLViewer, VIEWS, VIEWER_KEY} from './viewer.mjs';
+import {annotations} from './annotations.mjs';
 import {el as element, icon, link} from './api.mjs';
 
 export function partLists(projects) {
@@ -11,9 +12,9 @@ export function partLists(projects) {
   return lists.map(parts => ({parts, initial: shared ? parts.findIndex(a => key(a) === key(shared)) : 0}));
 }
 
-export async function loadMesh(project, part, signal, fullDetail) {
+export async function loadMesh(project, part, signal, fullDetail, upload = false) {
   const format = /\.3mf$/i.test(part.name) ? '3MF' : 'STL';
-  if (part.bytes > MAX_PREVIEW_BYTES) throw Error('Preview limit: 50 MiB');
+  checkModelSize(part.bytes,upload);
   if (!globalThis.crypto?.subtle) throw Error('Open over HTTPS or localhost to verify models');
   const path = [project.id, 'revisions', project.revision, 'files', part.name].map(encodeURIComponent).join('/');
   const response = await fetch('/api/projects/' + path, {signal});
@@ -24,7 +25,7 @@ export async function loadMesh(project, part, signal, fullDetail) {
   signal.throwIfAborted();
   const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
   if (hash !== part.sha256) throw Error(format + ' hash mismatch');
-  return parseModel(part.name, buffer, {signal,fullDetail});
+  return parseModel(part.name, buffer, {signal,fullDetail,upload});
 }
 
 export async function loadAssembly(project, parts, signal) {
@@ -161,6 +162,7 @@ function bindPart(panel, viewer, events, update) {
     const part = parts[select.selectedIndex];
     const label = assembly ? 'assembly' : part.name;
     viewer.setMesh(canvas, null, panel.pieceHost);
+    if (!panel.comparing && !assembly) viewer.annotations=annotations(panel,viewer,part.name,signal);
     geometry.replaceChildren();
     panel.dimensions=null;
     panel.loadFailed=false;
@@ -399,7 +401,7 @@ function comparisonControls(stage, panels, viewer, header) {
   return {delta,update};
 }
 
-export function renderPreview(container, projects) {
+export function renderPreview(container, projects, publishing = false) {
   const events = new AbortController();
   const {signal} = events;
   const comparing = projects.length===2;
@@ -445,14 +447,20 @@ export function renderPreview(container, projects) {
   const viewer = new STLViewer(active.map(p => p.canvas),saved,56);
   const header = partsBar(panels,signal);
   container.replaceChildren(header,stage,captions);
-  if (!comparing) {
-    panels[0].pieceHost=element('div',undefined,'piece-controls');
-    stage.before(panels[0].pieceHost);
-  }
   const comparison = comparing ? comparisonControls(stage,panels,viewer,header) : null;
   if (comparison) container.append(comparison.delta);
   const hint = comparing ? 'When both models load, they share a scale and are centered separately. ' : '';
-  container.append(element('p', hint + 'Drag or use arrow keys to rotate · Home to reset · STL units assumed mm.', 'viewer-help'),analysis);
+  container.append(element('p', hint + 'Drag or use arrow keys to rotate · Home to reset · STL units assumed mm.', 'viewer-help'));
+  if (!comparing) {
+    const pieceHost=element('div',undefined,'piece-controls');
+    const notes=element('section',undefined,'mesh-annotations');
+    const pins=element('div',undefined,'pin-layer');
+    stage.before(pieceHost);
+    stage.prepend(pins);
+    container.append(notes);
+    Object.assign(panels[0],{pieceHost,notes,pins,header,publishing});
+  }
+  container.append(analysis);
   const fit = printerControls(container,active,signal);
   function update() {
     fit();

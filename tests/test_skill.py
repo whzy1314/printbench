@@ -109,7 +109,11 @@ class HostedSkillTests(test_management_client.TLSFixture):
         assets = skill / 'assets'
         project = json.loads((assets / 'sample.json').read_bytes())
         project.update(status={'mesh': 'passed'}, status_evidence={'mesh': 'sample.txt'})
+        (assets / 'case.3mf').write_bytes(b'3MF fixture')
+        project['artifacts'].append('case.3mf')
         self.store.publish(project, assets)
+        pin = self.store.annotate('sample', 'r1', dict(id='clip', file='case.3mf', point=[1, 2, 3],
+                                  text='Check clearance'), self.store.state('sample')[0])
         server = make_server(self.store, 0, anonymous=True)
         server.socket = self.tls.wrap_socket(server.socket, server_side=True)
         origin = self.start(server)
@@ -129,6 +133,8 @@ class HostedSkillTests(test_management_client.TLSFixture):
         file = call('download', *target, '--attempt', report['id'], 'sample.txt', '--output', output)
         self.assertEqual(output.read_bytes(), (assets / 'sample.txt').read_bytes())
         brief = call('brief', *target)
+        self.assertEqual([f['name'] for f in brief['model_files']], ['case.3mf'])
+        self.assertEqual(brief['annotations'], [pin])
         self.assertEqual(brief['evidence_files']['mesh'], dict(file, name='sample.txt'))
         self.assertEqual(brief['failed_attempts'][0]['attachments'][0]['sha256'], file['sha256'])
 

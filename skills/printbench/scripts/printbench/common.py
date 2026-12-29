@@ -1,12 +1,14 @@
 """Specifications and bounded file access shared by the local and hosted CLIs."""
 import argparse
 from contextlib import contextmanager
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import re
 import stat
 import sys
+import unicodedata
 
 ID = re.compile(r'[a-z0-9][a-z0-9-]{0,63}\Z')
 FILENAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,119}\Z')
@@ -192,6 +194,31 @@ def validate_attempt(spec):
             raise BenchError('manifest.json is reserved')
     if len(set(names)) != len(names):
         raise BenchError('Duplicate attachment name')
+
+
+def validate_annotation(spec):
+    if not isinstance(spec, dict) or set(spec) != {'id', 'file', 'point', 'text'}:
+        raise BenchError('Expected a model annotation')
+    identifier(spec['id'])
+    if not filename(spec['file']).lower().endswith(('.stl', '.3mf')):
+        raise BenchError('Expected an STL or 3MF file')
+    point = spec['point']
+    if not isinstance(point, list) or len(point) != 3 or any(
+            type(v) not in (int, float) or not -sys.float_info.max <= v <= sys.float_info.max for v in point):
+        raise BenchError('Expected three finite coordinates')
+    text = spec['text']
+    if (not isinstance(text, str) or not text.strip() or len(text) > 2000 or
+            any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs') and c not in '\t\n\r' for c in text)):
+        raise BenchError('Expected annotation text (max 2000 characters)')
+
+
+def check_annotation(record, project, revision, files):
+    if (not isinstance(record, dict) or record.get('schema') != 1 or record.get('project') != project
+            or record.get('revision') != revision or not isinstance(record.get('recorded_at'), str)):
+        raise BenchError('Invalid annotation identity')
+    validate_annotation({k:v for k,v in record.items() if k not in ('schema','project','revision','recorded_at')})
+    if record['file'] not in files or datetime.fromisoformat(record['recorded_at']).tzinfo is None:
+        raise BenchError('Invalid annotation target or timestamp')
 
 
 def local_content(spec, source):
