@@ -66,7 +66,7 @@ class IntegrityTests(unittest.TestCase):
         legacy = self.store.root / 'other/project.json'
         legacy.write_text(json.dumps(dict(schema=1, id='other', current='r1', revisions=['r1'])))
         before = snapshot(self.store.root)
-        expected = dict(ok=True, projects=2, archived=1, revisions=3, attempts=1, files=7, issues=[])
+        expected = dict(ok=True, projects=2, archived=1, revisions=3, attempts=1, annotations=0, files=7, issues=[])
         self.assertEqual(verify(self.store), expected)
         cli = self.cli()
         self.assertEqual(cli.returncode, 0, cli.stderr)

@@ -1,6 +1,7 @@
 """Browser reads and optional management, loopback by default."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -13,6 +14,7 @@ from .common import BenchError, directory, read_bytes
 ZIP_WRITE_TIMEOUT = 10
 WEB = Path(__file__).resolve().parent.parent / 'web'
 HOSTNAME = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?')
+COMMIT = re.compile(r'[0-9a-f]{40}')
 STATIC = {'/':('index.html','text/html; charset=utf-8'),
           '/app.js':('app.js','text/javascript; charset=utf-8'),
           '/model-worker.mjs':('model-worker.mjs','text/javascript; charset=utf-8'),
@@ -21,6 +23,7 @@ STATIC = {'/':('index.html','text/html; charset=utf-8'),
           '/pieces.mjs':('pieces.mjs','text/javascript; charset=utf-8'),
           '/three.mjs':('three.mjs','text/javascript; charset=utf-8'),
           '/preview.mjs':('preview.mjs','text/javascript; charset=utf-8'),
+          '/annotations.mjs':('annotations.mjs','text/javascript; charset=utf-8'),
           '/comparison.mjs':('comparison.mjs','text/javascript; charset=utf-8'),
           '/preview.css':('preview.css','text/css; charset=utf-8'),
           '/api.mjs':('api.mjs','text/javascript; charset=utf-8'),
@@ -40,6 +43,11 @@ STATIC = {'/':('index.html','text/html; charset=utf-8'),
           '/licenses.txt':('licenses.txt','text/plain; charset=utf-8'),
           '/logo.svg':('logo.svg','image/svg+xml'),
           '/style.css':('style.css','text/css; charset=utf-8')}
+
+
+def build_commit():
+    value = os.environ.get('PRINTBENCH_COMMIT')
+    return value if isinstance(value, str) and COMMIT.fullmatch(value) else None
 
 
 def address(port, host):
@@ -129,6 +137,9 @@ def make_server(store, port=8765, *, host=None, management_token_file=None, mana
                 if parts == ['api','capabilities']:
                     # Loopback probes on hosted instances can read but cannot manage.
                     result = {'version': __version__, 'publish': anonymous and (host is None or canonical)}
+                    commit = build_commit()
+                    if commit is not None:
+                        result['commit'] = commit
                 elif parts == ['api','catalog']:
                     query = urlsplit(self.path).query
                     if re.search(r'%(?![0-9A-Fa-f]{2})', query):
@@ -149,6 +160,8 @@ def make_server(store, port=8765, *, host=None, management_token_file=None, mana
                 elif (len(parts) in (6, 7) and parts[:2] == ['api','projects']
                       and parts[3] == 'revisions' and parts[5] == 'attempt-pages'):
                     result = store.attempt_page(parts[2], parts[4], parts[6] if len(parts) == 7 else None)
+                elif len(parts) == 6 and parts[:2] == ['api','projects'] and parts[3] == 'revisions' and parts[5] == 'annotations':
+                    result = store.annotations(parts[2], parts[4])
                 elif len(parts) == 6 and parts[:2] == ['api','projects'] and parts[3] == 'revisions' and parts[5] == 'attempts':
                     result = store.attempts(parts[2],parts[4])
                 elif len(parts) == 7 and parts[:2] == ['api','projects'] and parts[3] == 'revisions' and parts[5] == 'attempts':

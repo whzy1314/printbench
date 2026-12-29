@@ -33,6 +33,18 @@ test('upload body keeps UTF-8 byte length, order, zero-length files and raw bina
   assert.throws(()=>uploadBody({...spec,name:'x'.repeat(1024**2)},files.reverse()),/1 MiB/);
 });
 
+test('reused files take null size slots and no bytes, including empty artifacts',async()=>{
+  const inherited=(name,size)=>({name,size,inherited:true});
+  const files=[inherited('a',0),new File(['xyz'],'b'),inherited('c',64*1024**2),new File([],'d')];
+  const spec={artifacts:files.map(f=>f.name)};
+  const bytes=Buffer.from(await uploadBody(spec,files).arrayBuffer());
+  const end=4+bytes.readUInt32BE(0);
+  assert.deepEqual(JSON.parse(bytes.subarray(4,end)),{spec,sizes:[null,3,null,0]});
+  assert.equal(bytes.subarray(end).toString(),'xyz');
+  const tooMany=Array.from('abcde',name=>inherited(name,64*1024**2));
+  assert.throws(()=>uploadBody({artifacts:[...'abcde']},tooMany),/256 MiB/);
+});
+
 test('assembly dimensions use the bounding box of every part in the original coordinate system',()=>{
   const box={dimensions:[10,4,2],center:[-8,0,5]};
   const lid={dimensions:[6,2,2],center:[9,0,-2]};

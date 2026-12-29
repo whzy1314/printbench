@@ -1,17 +1,25 @@
-import {el, link, api, icon, projectURL} from './api.mjs';
+import {el, link, api, icon, projectURL, projectState, frameBody, validID, management, sameOrigin, refreshConflict} from './api.mjs';
+import {compareRevisions} from './comparison.mjs';
+import {loadMesh} from './preview.mjs';
 import {page, saved, button, importArchive, publishInstructions} from './tools.mjs';
 import {assemble, ASSEMBLY_TRIANGLES, MAX_UPLOAD_BYTES} from './geometry.mjs';
 import {MAX_PREVIEW_BYTES, parseModel, STLViewer} from './viewer.mjs';
 
 const MiB = 1024 ** 2;
-const validID = value => /^[a-z0-9][a-z0-9-]{0,63}$/.test(value);
-const endpoint = id => '/manage/v1/projects/' + encodeURIComponent(id);
-const sameOrigin = {mode:'same-origin', redirect:'error', cache:'no-store'};
 const total = files => files.reduce((sum, f) => sum + f.size, 0);
 
-export function fileBatch(files) {
+function checkLimits(files) {
   if (!files.length || files.length > 100) throw Error('Choose 1–100 files.');
-  if (total(files) > MAX_UPLOAD_BYTES) throw Error('Choose up to 64 MiB of files in total.');
+  if (total(files.filter(f => !f.inherited)) > MAX_UPLOAD_BYTES) throw Error('Choose up to 64 MiB of new files.');
+  if (total(files) > 256 * MiB) throw Error('A revision can contain up to 256 MiB including reused files.');
+}
+
+export function fileBatch(files) {
+  checkLimits(files);
+  return normalizeFiles(files);
+}
+
+function normalizeFiles(files) {
   const names = new Set();
   return files.map(file => {
     const name = file.name.replace(/ +/g, '-');
@@ -23,8 +31,9 @@ export function fileBatch(files) {
   });
 }
 
+const splitTags = value => value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 export function tagsFrom(value) {
-  const tags = value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+  const tags = splitTags(value);
   if (tags.length > 24 || tags.some(tag => !validID(tag)) || new Set(tags).size !== tags.length)
     throw Error('Use up to 24 different tags, separated by commas. Use letters, numbers and hyphens, up to 64 characters each.');
   return tags;
@@ -37,51 +46,48 @@ export function suggestedRevision(revisions) {
   return 'r' + n;
 }
 
-// The existing hosted client protocol uses a big-endian length, UTF-8 metadata
-// and each original file in manifest order. Blob parts avoid a second full copy.
+// A null size reuses a verified file from the revision protected by If-Match.
 export function uploadBody(spec, files) {
   if (files.length !== spec.artifacts.length || files.some((f,i) => f.name !== spec.artifacts[i]))
     throw Error('The selected files do not match the revision.');
-  if (total(files) > MAX_UPLOAD_BYTES) throw Error('Browser uploads are limited to 64 MiB.');
-  const meta = new TextEncoder().encode(JSON.stringify({spec, sizes:files.map(f => f.size)}));
-  if (meta.length > MiB) throw Error('Project metadata must fit within 1 MiB.');
-  const prefix = new DataView(new ArrayBuffer(4));
-  prefix.setUint32(0, meta.length);
-  return new Blob([prefix, meta, ...files], {type:'application/octet-stream'});
+  checkLimits(files);
+  return frameBody(spec, files.map(f => f.inherited ? null : f.size), files.filter(f => !f.inherited));
 }
 
 async function currentProject(id) {
   if (!validID(id)) throw Error('Invalid project ID.');
-  const state = await fetch(endpoint(id) + '/state', sameOrigin);
-  const etag = state.headers.get('ETag');
-  if (!state.ok || !/^"[a-f0-9]{32}"$/.test(etag)) throw Error('Cannot read the current project state.');
-  const {current, archived} = await state.json();
-  if (archived || !validID(current)) throw Error('This project is unavailable.');
+  const state = await projectState(id);
+  const {current} = state;
   const base = '/api/projects/' + id;
   const [project, history] = await Promise.all([api(base + '/revisions/' + current), api(base + '/history')]);
   if (project.id !== id || project.revision !== current || history.current !== current)
     throw Error('The project changed. Reload to start from its latest revision.');
-  return {project, revisions:history.revisions, etag};
+  return {project, revisions:history.revisions, state};
 }
 
-async function publish(spec, files, etag) {
-  const headers = etag ? {'If-Match':etag} : {'If-None-Match':'*'};
+async function publish(spec, files, state) {
+  const headers = state ? {'If-Match':state.etag} : {'If-None-Match':'*'};
   const body = uploadBody(spec, files);
   const unknown = 'Could not confirm publication. Check the project history before retrying.';
   let result;
   try {
-    result = await fetch(endpoint(spec.id), {...sameOrigin, method:'PUT', headers, body});
+    result = await fetch(management(spec.id), {...sameOrigin, method:'PUT', headers, body});
   } catch { throw Error(unknown); }
-  if (result.status === 412) throw Error(etag
-    ? 'This project changed. Check the latest revision and reload before publishing.'
+  if (result.status === 412) throw Error(state
+    ? await refreshConflict(state)
     : 'This project ID already exists. Choose another ID or add a revision to the existing project.');
+  if ([404,409].includes(result.status) && files.some(f => f.inherited))
+    throw Error('Could not publish this revision. Check the project history and verify that reused files are still available.');
   if (result.status === 409) throw Error('Publication conflict. Check the revision ID and project history.');
   if (result.status === 413) throw Error('Upload too large for this server. Reduce the file size.');
   if ([401,403,404,405].includes(result.status)) throw Error('Publishing is unavailable on this server.');
   if (result.status === 400) throw Error('The server rejected this revision. Check its fields and files.');
   if (result.status !== 201) throw Error(unknown);
   const manifest = await result.json().catch(() => null);
-  if (manifest?.id !== spec.id || manifest.revision !== spec.revision) throw Error(unknown);
+  if (manifest?.id !== spec.id || manifest.revision !== spec.revision ||
+      !Array.isArray(manifest.artifacts) || manifest.artifacts.length !== files.length ||
+      manifest.artifacts.some((a,i) => a?.name !== files[i].name || a.bytes !== files[i].size ||
+        (files[i].inherited && a.sha256 !== files[i].sha256))) throw Error(unknown);
   return projectURL(spec.id, spec.revision);
 }
 
@@ -145,7 +151,7 @@ function restoreForm({spec, files}, drop) {
 }
 
 const isModel = f => /\.(stl|3mf)$/i.test(f.name);
-const displaySize = n => n < 1024 ? n + ' B' : n < MiB ? Math.ceil(n/1024) + ' KiB' : (n/MiB).toFixed(2) + ' MiB';
+export const displaySize = n => n < 1024 ? n + ' B' : n < MiB ? Math.ceil(n/1024) + ' KiB' : (n/MiB).toFixed(2) + ' MiB';
 
 const rounded = dims => dims.map(n => Number(n.toPrecision(7)));
 const sizeText = dims => rounded(dims).join(' × ') + ' mm';
@@ -160,7 +166,7 @@ export function assemblyDimensions(parts) {
   });
 }
 
-function filePanel(panel, source, axes, hint, result) {
+function filePanel(panel, source, axes, hint, result, project, review) {
   const list = el('div', undefined, 'upload-list');
   const preview = el('div', undefined, 'archive-project');
   const title = el('h2');
@@ -175,15 +181,19 @@ function filePanel(panel, source, axes, hint, result) {
   let dimensions, failure;
   const find = key => parts.find(part => part.file.name === key);
   const automatic = () => parts.length > 1 ? 'assembly' : parts[0]?.file.name || 'manual';
+  const model = (file, options) => file.inherited
+    ? loadMesh(project, file, options.signal, options.fullDetail, options.upload)
+    : parseModel(file.name, file, options);
 
   function fill() {
     const key = source.value;
-    const dims = key === 'assembly' ? dimensions : find(key)?.dimensions;
+    const dims = key === 'current' ? project.dimensions_mm : key === 'assembly' ? dimensions : find(key)?.dimensions;
     if (key !== 'manual' || pinned !== 'manual') {
-      const values = usable(dims) ? rounded(dims) : [];
+      const values = key === 'current' ? dims : usable(dims) ? rounded(dims) : [];
       axes.forEach((axis,i) => axis.value = values[i] ?? '');
     }
-    if (key === 'manual') hint.textContent = 'Enter the overall size in millimetres.';
+    if (key === 'current') hint.textContent = 'Using the declared size from ' + project.revision + '.';
+    else if (key === 'manual') hint.textContent = 'Enter the overall size in millimetres.';
     else if (key === 'assembly' && failure) hint.textContent = failure + ' Choose a model or enter the size manually.';
     else if (find(key)?.error || (dims && !usable(dims))) hint.textContent = 'No usable size. Choose another source or enter dimensions manually.';
     else if (!dims) hint.textContent = 'Measuring models…';
@@ -193,6 +203,7 @@ function filePanel(panel, source, axes, hint, result) {
     else if (/\.3mf$/i.test(key)) hint.textContent = 'Measured from the 3MF build in millimetres.';
     else hint.textContent = 'Measured from one model. STL coordinates are assumed to be millimetres.';
     axes[0].setCustomValidity(key !== 'manual' && !usable(dims) ? hint.textContent : '');
+    review();
   }
 
   function choose(key) {
@@ -204,7 +215,7 @@ function filePanel(panel, source, axes, hint, result) {
   }
   source.onchange = () => {
     choose(source.value);
-    if (source.value !== 'manual') show(source.value);
+    if (!['manual','current'].includes(source.value)) show(source.value);
   };
   for (const axis of axes) axis.oninput = () => choose('manual');
 
@@ -252,7 +263,7 @@ function filePanel(panel, source, axes, hint, result) {
       const meshes = [];
       for (const part of targets) {
         const cached=all || part.mesh?.detail ? part.mesh : null;
-        meshes.push(measured || cached || await parseModel(part.file.name, part.file, {signal,fullDetail:!all}));
+        meshes.push(measured || cached || await model(part.file, {signal,fullDetail:!all}));
         if (signal.aborted) return;
       }
       const mesh = all ? assemble(meshes,targets.map(p=>p.file.name)) : meshes[0];
@@ -281,8 +292,8 @@ function filePanel(panel, source, axes, hint, result) {
     const fullDetail=selected===part.file.name;
     try {
       part.controller = new AbortController();
-      mesh = await parseModel(part.file.name, part.file, {upload:true, signal:part.controller.signal,fullDetail});
-      if (!records.has(part.file)) return;
+      mesh = await model(part.file, {upload:true, signal:part.controller.signal,fullDetail});
+      if (records.get(part.file) !== part) return;
       part.dimensions = mesh.dimensions;
       part.center = mesh.center;
       part.previewError = mesh.previewError;
@@ -299,7 +310,7 @@ function filePanel(panel, source, axes, hint, result) {
       active--;
       pump();
     }
-    if (!records.has(part.file)) return;
+    if (records.get(part.file) !== part) return;
     updateSizes();
     if (selected === part.file.name) show(selected,fullDetail ? mesh : undefined);
     else if (selected === 'assembly' && (failure || dimensions)) show(selected);
@@ -313,7 +324,7 @@ function filePanel(panel, source, axes, hint, result) {
     }
   }
 
-  return (files, remove) => {
+  return (files, remove, replace) => {
     const previous = parts;
     for (const [file,part] of records) if (!files.includes(file)) {
       part.controller?.abort();
@@ -338,28 +349,82 @@ function filePanel(panel, source, axes, hint, result) {
       } else row.append(el('span', file.name));
       const discard = button('', 'x', () => remove(file));
       discard.setAttribute('aria-label', 'Remove ' + file.name);
-      row.append(el('small', displaySize(file.size), 'muted'), discard);
+      const actions = el('div', undefined, 'upload-actions');
+      if (project) {
+        const pick = button('Replace', null, () => replace(file));
+        pick.setAttribute('aria-label', 'Replace ' + file.name);
+        actions.append(pick);
+      }
+      actions.append(discard);
+      row.append(el('small', displaySize(file.size), 'muted'), actions);
       list.append(row);
     }
 
     summary.hidden = parts.length < 2;
     source.replaceChildren();
+    if (project) source.add(new Option('Current revision (' + project.revision + ')', 'current'));
     if (!summary.hidden) source.add(new Option('Assembly (all parts)', 'assembly'));
     for (const {file} of parts) source.add(new Option(file.name, file.name));
     source.add(new Option('Manual', 'manual'));
-    if (pinned !== 'manual' && !find(pinned) && !(pinned === 'assembly' && !summary.hidden)) pinned = null;
-    source.value = pinned || automatic();
+    if (pinned && !Array.from(source.options).some(o => o.value === pinned)) pinned = null;
+    const unchanged = project && parts.every(p => p.file.inherited) && parts.length === project.artifacts.filter(isModel).length;
+    source.value = pinned || (project && (!parts.length || unchanged) ? 'current' : automatic());
     updateSizes();
     // Changing a supporting file should leave the current canvas and camera intact.
     const changed = previous.length !== parts.length || parts.some((p,i) => p !== previous[i]);
     const newAssembly = previous.length < 2 && parts.length > 1 && source.value === 'assembly';
-    const keep = selected === 'assembly' ? !summary.hidden : find(selected);
+    const keep = selected === 'assembly' ? !summary.hidden : previous.includes(find(selected));
     if (!keep || newAssembly) {
-      const next = source.value === 'manual' ? automatic() : source.value;
+      const next = ['manual','current'].includes(source.value) ? automatic() : source.value;
       show(next === 'manual' ? undefined : next);
     } else if (changed && selected === 'assembly') show(selected);
     pump();
   };
+}
+
+async function revisionFiles(files, batch, originals, target) {
+  const next = files.slice();
+  if (batch.length > 100 || total(batch) > 256 * MiB) throw Error('Choose up to 100 files and 256 MiB per revision.');
+  for (const file of normalizeFiles(batch)) {
+    const match = next.findIndex(f => f.name === file.name);
+    if (target && match >= 0 && next[match] !== target) throw Error('Duplicate filename “' + file.name + '”.');
+    const index = target ? next.indexOf(target) : match;
+    const original = originals.get(file.name);
+    let selected = file;
+    if (original && file.size === original.size) {
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      const hash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+      if (hash === original.sha256) selected = original;
+    }
+    next[index < 0 ? next.length : index] = selected;
+  }
+  checkLimits(next);
+  return next;
+}
+
+function revisionReview(section, project, draft, files, undo) {
+  const {rows, artifacts} = compareRevisions(project, {...draft, artifacts:files,
+    status:{mesh:'unknown', slicer:'unknown', physical:'unknown'}, status_evidence:{}});
+  const list = el('ul');
+  for (const {label, values:[before, after], changed} of artifacts) {
+    const filename = (before || after).name;
+    const item = el('li');
+    item.append(el('b', label, changed ? '' : 'muted'), el('span', filename));
+    if (before && changed) {
+      const revert = button('Restore', null, () => undo(filename));
+      revert.setAttribute('aria-label', 'Restore ' + filename);
+      item.append(revert);
+    }
+    list.append(item);
+  }
+  section.replaceChildren(el('h2', 'Changes from ' + project.revision), list);
+  for (const {label, values, kind, changed} of rows) {
+    if (!changed) continue;
+    const detail = el('details');
+    const [from,to] = values.map(v => (kind === 'file' ? v?.name : kind === 'list' ? v.join('\n') : v) || '—');
+    detail.append(el('summary', label), el('p', 'Before · ' + from, 'muted'), el('p', 'After · ' + to));
+    section.append(detail);
+  }
 }
 
 export async function importProject(params, writable) {
@@ -367,9 +432,9 @@ export async function importProject(params, writable) {
   if (params.has('zip')) return importArchive(restore);
   const append = params.get('append');
   if (append !== null && !writable) throw Error('Browser publishing is disabled for this library.');
-  const {project, revisions, etag} = append !== null ? await currentProject(append) : {};
+  const {project, revisions, state} = append !== null ? await currentProject(append) : {};
   const area = page(project ? 'Add revision' : writable ? 'New project' : 'Prepare project',
-    project ? project.name + ' · Current revision ' + project.revision + '. Include every file for the new revision. Earlier revisions stay intact.'
+    project ? project.name + ' · Reusing files from ' + project.revision + '. Add files with matching names to replace them. Earlier revisions stay intact.'
       : 'Choose your files, check the preview and fill in the project details.');
   document.title = area.querySelector('h1').textContent + ' · PrintBench';
   if (!writable) area.firstChild.append(el('p', 'Browser publishing is disabled. Files stay on this device. Prepare a spec for the CLI or an agent.', 'muted'));
@@ -379,7 +444,7 @@ export async function importProject(params, writable) {
   const choose = button('Choose files', 'folder-open', () => picker.click(), 'primary');
   const heading = el('h2', 'Drop project files here');
   drop.append(icon('folder-input',32), heading,
-    el('p', 'STL, 3MF, STEP and supporting files · Up to 100 files, 64 MiB total', 'muted'), choose, picker);
+    el('p', 'STL, 3MF, STEP and supporting files · Up to 100 files, 64 MiB of uploads', 'muted'), choose, picker);
   const zip = link('Import ZIP', '/?view=import&zip=1', 'button');
   if (!project) drop.append(zip);
   const warning = el('p', '', 'tools-error');
@@ -414,30 +479,57 @@ export async function importProject(params, writable) {
   fields.append(hint);
   const requirements = field(fields, 'Requirements', project?.requirements.join('\n'), {
     required:false, multiline:true, rows:2, placeholder:'Optional · one requirement per line'});
-  form.append(el('p', writable ? 'Files stay local until you publish. Checks start as unknown.' : 'No files will be uploaded.', 'muted'));
+  const initialRequirements = requirements.value;
+  const changes = el('section', undefined, 'upload-changes');
+  if (project) form.append(changes);
+  form.append(el('p', project ? 'Only new or modified files upload (64 MiB maximum). Checks start as unknown.' :
+    writable ? 'Files stay local until you publish. Checks start as unknown.' : 'No files will be uploaded.', 'muted'));
 
-  let files = [], customID = !!project;
-  const draw = filePanel(panel, source, axes, hint, result);
+  const originals = new Map(project?.artifacts.map((a,position) => [a.name, {...a, size:a.bytes, inherited:true, position}]));
+  let files = [...originals.values()], customID = !!project;
+  function draft() {
+    const req = project && requirements.value === initialRequirements ? project.requirements :
+      requirements.value.split('\n').map(line => line.trim()).filter(Boolean);
+    const spec = {id:id.value, revision:revision.value, name:name.value.trim(), notes:notes.value.trim(),
+      requirements:req.length ? req : ['No requirements specified.'], dimensions_mm:axes.map(input => input.valueAsNumber),
+      tags:splitTags(tags.value), artifacts:files.map(f => f.name)};
+    if (project?.thumbnail && spec.artifacts.includes(project.thumbnail)) spec.thumbnail = project.thumbnail;
+    return spec;
+  }
+  function review() {
+    if (!project) return;
+    revisionReview(changes, project, draft(), files, filename => {
+      if (drop.inert) return;
+      const original = originals.get(filename);
+      const next = files.slice();
+      const index = next.findIndex(f => f.name === filename);
+      if (index < 0) next.splice(original.position,0,original);
+      else next[index] = original;
+      try { checkLimits(next); }
+      catch (e) { warning.textContent = e.message; return; }
+      files = next;
+      refresh();
+    });
+  }
+  const draw = filePanel(panel, source, axes, hint, result, project, review);
   id.oninput = () => { customID = !!id.value; };
   name.oninput = () => {
     if (!customID) id.value = name.value.toLowerCase().replace(/[^a-z0-9]+/g,'-').slice(0,64).replace(/^-|-$/g,'');
   };
-  form.oninput = () => result.replaceChildren();
+  form.oninput = () => { result.replaceChildren(); review(); };
   const action = project ? 'Publish revision' : 'Publish project';
   const submit = publication(form, writable ? action : 'Prepare spec', drop, async sending => {
     if (!validID(id.value) || !validID(revision.value)) throw Error('Enter valid project and revision IDs.');
     if (revisions?.includes(revision.value)) throw Error('That revision already exists. Choose a new revision ID.');
     if (!name.value.trim() || !notes.value.trim()) throw Error('Enter a project name and description.');
-    const dims = axes.map(input => input.valueAsNumber);
+    const spec = draft();
+    const {dimensions_mm:dims, requirements:req} = spec;
     if (!dims.every(n => Number.isFinite(n) && n > 0)) throw Error('All three dimensions must be greater than zero.');
-    const req = requirements.value.split('\n').map(line => line.trim()).filter(Boolean);
     if (req.length > 100 || req.some(s => s.length > 10000)) throw Error('Use up to 100 requirements of 10,000 characters each.');
-    const spec = {id:id.value, revision:revision.value, name:name.value.trim(), notes:notes.value.trim(),
-      requirements:req.length ? req : ['No requirements specified.'], dimensions_mm:dims,
-      tags:tagsFrom(tags.value), artifacts:files.map(f => f.name)};
+    spec.tags = tagsFrom(tags.value);
     if (writable) {
       sending();
-      return publish(spec, files, etag);
+      return publish(spec, files, state);
     } else {
       result.replaceChildren(publishInstructions(spec));
       result.scrollIntoView({block:'nearest'});
@@ -455,9 +547,14 @@ export async function importProject(params, writable) {
       if (drop.inert) return;
       files = files.filter(item => file !== item);
       refresh();
+    }, file => {
+      const input = el('input');
+      input.type = 'file';
+      input.onchange = () => add([...input.files], file);
+      input.click();
     });
   }
-  function add(batch) {
+  async function add(batch, target) {
     if (drop.inert || !batch.length) return;
     if (batch.some(f => /\.zip$/i.test(f.name))) {
       if (!project && !files.length && batch.length === 1) return importArchive(restore, batch[0]);
@@ -465,13 +562,20 @@ export async function importProject(params, writable) {
       return;
     }
     try {
-      files = fileBatch([...files, ...batch]);
+      if (project) {
+        drop.inert = panel.inert = submit.disabled = true;
+        files = await revisionFiles(files, batch, originals, target);
+      } else files = fileBatch([...files, ...batch]);
       if (!name.value.trim()) {
         name.value = (batch.find(isModel) || batch[0]).name.replace(/\.[^.]+$/, '').replace(/[-_]+/g,' ');
         name.oninput();
       }
       refresh();
     } catch (e) { warning.textContent = e.message; }
+    finally {
+      drop.inert = panel.inert = false;
+      submit.disabled = !files.length;
+    }
   }
   picker.onchange = () => {
     add([...picker.files]);

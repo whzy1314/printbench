@@ -3,23 +3,35 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+# Each main run reads the tags written by its predecessor.
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && 'printbench-release' || github.run_id }}
+  queue: max
+
 jobs:
   tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      source: ${{ steps.version.outputs.source }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 0
+      - name: Prepare the exact version to test
+        id: version
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && !github.event.deleted
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B tools/version.py --prepare
+          echo "source=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Python store, CLI and HTTP tests
-        run: |
-          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          fi
-          python3 -m unittest discover -s tests -v
+        run: python3 -m unittest discover -s tests -v
       - name: JavaScript unit tests
         run: |
           node --check web/app.js
@@ -43,15 +55,74 @@ jobs:
           )
           PATH="$RUNNER_TEMP/linux-amd64:$PATH" "$RUNNER_TEMP/helm-env/bin/python" -m unittest discover -s tests/deployment -v
 
-  publish:
+  version:
     needs: tests
     if: >-
       success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.repository == 'whzy1314/printbench' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      source: ${{ steps.commit.outputs.source }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reproduce the tested commit
+        env:
+          TESTED_SHA: ${{ needs.tests.outputs.source }}
+        run: |
+          test "$GITHUB_REPOSITORY" = whzy1314/printbench
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B tools/version.py --prepare
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          python3 -B -c 'from printbench import __version__; print("VERSION=" + __version__)' >> "$GITHUB_ENV"
+      - name: Tag the tested source without changing main
+        id: commit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source=$(git rev-parse HEAD)
+          main=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [[ "$main" != "$GITHUB_SHA" ]]; then
+            echo 'A newer push will handle any unreleased changes.'
+            exit 0
+          fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          ref="refs/tags/v$VERSION"
+          if git show-ref --verify --quiet "$ref"; then
+            # A non-release build can still need version-stamped files off main.
+            ref="refs/tags/build/$GITHUB_SHA"
+            if [[ "$source" == "$main" || "$(git rev-parse "refs/tags/v$VERSION^{commit}")" == "$source" ]]; then
+              ref=''
+            fi
+          fi
+          if [[ -n "$ref" ]]; then
+            basic=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+            echo "::add-mask::$basic"
+            export GIT_HEADER="AUTHORIZATION: basic $basic"
+            unset GITHUB_TOKEN basic
+            git -c http.followRedirects=false --config-env=http.extraHeader=GIT_HEADER push origin "$source:$ref"
+          fi
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: version
+    if: >-
+      success() && needs.version.outputs.source != '' && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       github.repository == 'whzy1314/printbench' && !github.event.deleted
     permissions:
       contents: read
       packages: write
     uses: ./.github/workflows/publish-image.yaml
+    with:
+      source: ${{ needs.version.outputs.source }}
 
   promote:
     needs: publish
@@ -60,15 +131,14 @@ jobs:
       github.repository == 'whzy1314/printbench' && !github.event.deleted && vars.IMAGE_PROMOTION_PAUSED != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    concurrency:
-      group: printbench-image-promotion
-      queue: max # An out-of-order older run must not replace an already queued run.
     permissions:
       contents: write
     steps:
       - name: Advance the verified image pointer
         shell: bash
         env:
+          SOURCE_SHA: ${{ needs.publish.outputs.source }}
+          VERSION: ${{ needs.publish.outputs.version }}
           IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
           GITHUB_TOKEN: ${{ github.token }}
           PUSH_DELETED: ${{ github.event.deleted == true }}
@@ -78,7 +148,8 @@ jobs:
             echo 'Promote only from whzy1314/printbench main, not a deletion.' >&2
             exit 1
           fi
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
           target=refs/heads/deploy/image
           temp=$(mktemp -d "$RUNNER_TEMP/printbench-release.XXXXXX")
@@ -91,23 +162,26 @@ jobs:
           current=$(git cat-file blob "$base:release.json" | python3 -c '
           import json, re, sys
           fields = json.load(sys.stdin, object_pairs_hook=tuple)
-          if not isinstance(fields, tuple) or sorted(k for k, _ in fields) != ["imageDigest", "sourceSha"]:
+          keys = ["imageDigest", "sourceSha"]
+          if not isinstance(fields, tuple) or sorted(k for k, _ in fields) not in (keys, keys + ["version"]):
               sys.exit("Invalid release.json keys")
           record = dict(fields)
+          if "version" in record and (not isinstance(record["version"], str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", record["version"])):
+              sys.exit("Invalid release version")
           for key, pattern in (("sourceSha", "[0-9a-f]{40}"), ("imageDigest", "sha256:[0-9a-f]{64}")):
               if not isinstance(record[key], str) or not re.fullmatch(pattern, record[key]):
                   sys.exit("Invalid release.json value")
           print(record["sourceSha"])
           ')
-          if [[ "$current" == "$GITHUB_SHA" ]]; then
+          if [[ "$current" == "$SOURCE_SHA" ]]; then
             echo 'This source commit is already promoted.'
             exit 0
           fi
-          blob=$(jq -n --arg sourceSha "$GITHUB_SHA" --arg imageDigest "$IMAGE_DIGEST" \
-            '{sourceSha: $sourceSha, imageDigest: $imageDigest}' | git hash-object -w --stdin)
+          blob=$(jq -n --arg version "$VERSION" --arg sourceSha "$SOURCE_SHA" --arg imageDigest "$IMAGE_DIGEST" \
+            '{version: $version, sourceSha: $sourceSha, imageDigest: $imageDigest}' | git hash-object -w --stdin)
           tree=$(printf '100644 blob %s\trelease.json\n' "$blob" | git mktree)
           commit=$(git -c user.name=whzy1314 -c user.email=whzy1314@users.noreply.github.com \
-            commit-tree "$tree" -p "$base" -m "Promote image for $GITHUB_SHA")
+            commit-tree "$tree" -p "$base" -m "Promote image for $SOURCE_SHA")
 
           # Check the advertised parent so a normal push cannot recreate a deleted branch.
           cat > pre-push <<'HOOK'
@@ -130,4 +204,4 @@ jobs:
             push "$remote" "$commit:$target"
           readback=$(git ls-remote --exit-code "$remote" "$target")
           [[ "$readback" == "$commit"$'\t'"$target" ]]
-          printf 'Promoted %s at %s\n' "$GITHUB_SHA" "$commit"
+          printf 'Promoted %s at %s\n' "$SOURCE_SHA" "$commit"

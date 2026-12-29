@@ -4,7 +4,7 @@ import {el} from './api.mjs';
 import {MAX_SHELLS} from './pieces.mjs';
 
 // A single ray, without allocating a list of every overlapping triangle hit.
-function pick(group,x,y) {
+function pick(group,x,y,point) {
   const inverse=group.quaternion.clone().invert();
   const origin=new THREE.Vector3(x,y,6).applyQuaternion(inverse);
   const ray=new THREE.Ray(origin.clone(),new THREE.Vector3(0,0,-1).applyQuaternion(inverse));
@@ -12,12 +12,16 @@ function pick(group,x,y) {
   let nearest=Infinity, selected=null;
   for (const part of group.children) {
     ray.origin.copy(origin).sub(part.position);
-    if (!ray.intersectsBox(part.geometry.boundingBox)) continue;
+    if (part.geometry.boundingBox && !ray.intersectsBox(part.geometry.boundingBox)) continue;
     const p=part.geometry.attributes.position.array;
     for (let i=0;i<p.length;i+=9) {
       if (!ray.intersectTriangle(a.fromArray(p,i),b.fromArray(p,i+3),c.fromArray(p,i+6),false,hit)) continue;
       const distance=hit.distanceToSquared(ray.origin);
-      if (distance<nearest) { nearest=distance; selected=part; }
+      if (distance<nearest) {
+        nearest=distance;
+        selected=part;
+        point?.copy(hit);
+      }
     }
   }
   return selected;
@@ -140,6 +144,24 @@ export function createRenderer() {
       return pieceControls(build(mesh,mesh.pieces),host,target,viewer);
   }
 
+  // File coordinates are in mm. GPU vertices are centered and scaled to a unit diagonal.
+  function pinView(mesh) {
+    const group=models.get(mesh);
+    if (group.solo || group.children.some(part=>part.position.lengthSq())) return null;
+    const span=Math.hypot(...mesh.dimensions), center=new THREE.Vector3().fromArray(mesh.center);
+    const v=new THREE.Vector3();
+    return {
+      surface(x,y) {
+        if (!pick(group,x/group.pixels,-y/group.pixels,v)) return null;
+        return v.multiplyScalar(span).add(center).toArray();
+      },
+      project(point) {
+        v.fromArray(point).sub(center).divideScalar(span).applyQuaternion(group.quaternion);
+        return [v.x*group.pixels,-v.y*group.pixels];
+      },
+    };
+  }
+
   function draw(ctx,mesh,{width,height,viewport,scale,yaw,pitch,color,material,wireframe}) {
     const pixels=Math.hypot(...mesh.dimensions)*scale;
     if (context.isContextLost() || !(pixels>0) || !Number.isFinite(pixels)) return false;
@@ -181,5 +203,5 @@ export function createRenderer() {
     models.delete(mesh);
     renderer.renderLists.dispose();
   }
-  return {draw,dispose,controls,canvas};
+  return {draw,dispose,controls,pinView,canvas};
 }

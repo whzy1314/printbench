@@ -87,6 +87,98 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(json.loads(body)['projects'][0]['tags'], ['fixture'])
         self.assertEqual(self.request(self.read, 'PUT', '/api/catalog')[0], 405)
 
+    def test_append_reuses_only_verified_current_artifacts_and_preserves_provenance(self):
+        old = self.store.publish(self.spec, self.source)
+        tag, _ = self.state()
+        spec = dict(self.spec, revision='r2', artifacts=['zero.stl','tile.stl','new.txt'])
+        upload = frame(spec, b'new', [0,None,3])
+        self.assertEqual(self.publish(body=upload)[0], 400)
+        self.assertEqual(self.publish(body=upload, match='"' + '0'*32 + '"')[0], 412)
+        missing = frame(dict(spec, artifacts=['absent.stl']), b'', [None])
+        self.assertEqual(self.publish(body=missing, match=tag)[0], 409)
+        with patch('printbench.store.MAX_TOTAL', 12):
+            self.assertEqual(self.publish(body=upload, match=tag)[0], 409)
+        source = self.store.root / 'tile/revisions/r1/tile.stl'
+        source.write_bytes(b'bad fixture')
+        self.assertEqual(self.publish(body=upload, match=tag)[0], 409)
+        self.assertFalse((source.parent.parent / 'r2').exists())
+        self.assertEqual(self.state()[0], tag)
+        source.write_bytes(b'CLI fixture')
+        status, _, body = self.publish(body=upload, match=tag)
+        self.assertEqual(status, 201, body)
+        manifest = json.loads(body)
+        self.assertEqual([a['name'] for a in manifest['artifacts']], spec['artifacts'])
+        entry = old['artifacts'][0]
+        self.assertEqual(manifest['artifacts'][1], dict(entry, provenance=dict(entry['provenance'], reused_from='r1')))
+        self.assertEqual(self.store.get('tile','r1'), old)
+        self.assertEqual(self.store.artifact('tile','r2','new.txt')[0], b'new')
+        self.assertEqual(self.store.artifact('tile','r2','zero.stl')[0], b'')
+        source.write_bytes(b'changed after publication')
+        self.assertEqual(self.store.artifact('tile','r2','tile.stl')[0], b'CLI fixture')
+
+    def test_recommendation_is_independent_of_current_and_requires_fresh_state(self):
+        first = self.store.publish(self.spec, self.source)
+        tag, _ = self.state()
+        self.assertEqual(self.transition('revisions/missing/recommend', tag)[0], 409)
+        self.assertEqual(self.transition('revisions/r1/recommend', tag)[0], 200)
+        self.assertEqual(self.transition('revisions/r1/unrecommend', tag)[0], 412)
+        self.store.publish(dict(self.spec, revision='r2'), self.source)
+        self.assertEqual(self.store.history('tile'), dict(current='r2', revisions=['r1','r2'], recommended='r1'))
+        self.assertEqual(self.store.catalog()['projects'][0]['recommended'], 'r1')
+        self.assertEqual(self.store.get('tile','r1'), first)
+        tag, state = self.state()
+        self.assertEqual(state['recommended'], 'r1')
+        self.assertEqual(self.transition('revisions/r2/unrecommend', tag)[0], 409)
+        self.assertEqual(self.transition('revisions/r2/recommend', tag)[0], 200)
+        self.assertEqual(self.transition('archive', self.state()[0])[0], 200)
+        self.assertEqual(self.transition('revisions/r2/unrecommend', self.state()[0])[0], 409)
+        self.assertEqual(self.transition('restore', self.state()[0])[0], 200)
+        self.assertEqual(self.store.history('tile')['recommended'], 'r2')
+        self.assertEqual(self.transition('revisions/r2/unrecommend', self.state()[0])[0], 200)
+        self.assertNotIn('recommended', self.store.history('tile'))
+        self.assertNotIn('recommended', self.state()[1])
+
+    def test_annotations_are_scoped_immutable_validated_and_archived_with_project(self):
+        from printbench.integrity import verify
+        original = self.store.publish(self.spec, self.source)
+        path = '/revisions/r1/annotations'
+        read = '/api/projects/tile' + path
+        self.assertEqual(json.loads(self.request(self.read, 'GET', read)[2]), [])
+        spec = dict(id='hole', file='tile.stl', point=[0,-3,1.25], text='Increase by 0.2 mm')
+        tag, _ = self.state()
+        headers = {'Content-Type':UPLOAD,'If-Match':tag}
+        for change in [dict(id='../pin'), dict(file='other.stl'), dict(file='file.txt'), dict(file='../tile.stl'),
+                       dict(point=[0,0]), dict(point=[0,False,1]), dict(point=[0,float('inf'),1]),
+                       dict(point=[0,0,'0']), dict(text='\x00'), dict(text=' '), dict(text='x'*2001), dict(extra=1)]:
+            with self.subTest(change=change):
+                body = frame(spec | change, b'', [])
+                expected = 409 if change.get('file') == 'other.stl' else 400
+                self.assertEqual(self.manage_request('PUT', PATH+path, headers, body)[0], expected)
+        body = frame(spec, b'', [])
+        self.assertEqual(self.request(self.manage, 'PUT', PATH+path, headers, body)[0], 401)
+        self.assertEqual(self.manage_request('PUT', PATH+path, headers, frame(spec))[0], 400)
+        status, _, payload = self.manage_request('PUT', PATH+path, headers, body)
+        self.assertEqual(status, 201)
+        record = json.loads(payload)
+        self.assertEqual({k:record[k] for k in spec}, spec)
+        self.assertEqual(self.manage_request('PUT', PATH+path, headers, body)[0], 412)
+        headers['If-Match'] = self.state()[0]
+        self.assertEqual(self.manage_request('PUT', PATH+path, headers, body)[0], 409)
+        with patch('printbench.attempts.MAX_ANNOTATIONS', 1):
+            extra = frame(dict(spec,id='second'), b'', [])
+            self.assertEqual(self.manage_request('PUT', PATH+path, headers, extra)[0], 409)
+        self.assertEqual(self.store.get('tile'), original)
+        self.assertEqual(self.store.attempts('tile','r1'), [])
+        self.assertEqual(json.loads(self.request(self.read, 'GET', read)[2]), [record])
+        self.assertEqual(self.transition('archive', self.state()[0])[0], 200)
+        self.assertEqual(self.request(self.read, 'GET', read)[0], 404)
+        self.assertTrue(verify(self.store)['ok'])
+        file = self.store.root/'tile/annotations/r1/hole/manifest.json'
+        file.write_text(json.dumps(dict(record, file='other.stl')))
+        self.assertFalse(verify(self.store)['ok'])
+        self.assertEqual(self.transition('restore', self.state()[0])[0], 200)
+        self.assertEqual(json.loads(self.request(self.read, 'GET', read)[2]), [{'id':'hole', 'unavailable':True}])
+
     def test_attempt_upload_reuses_writer_gates_and_requires_matching_state(self):
         self.assertEqual(self.publish()[0], 201)
         tag, _ = self.state()

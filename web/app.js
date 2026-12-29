@@ -156,8 +156,10 @@ try {
     await importProject(params,await publishing);
   }else if(['printers','settings'].includes(view)){
     const {printers,settings}=await import('./tools.mjs');
-    if(view==='settings') settings((await capabilities)?.version);
-    else printers();
+    if(view==='settings'){
+      const info=await capabilities;
+      settings(info?.version,info?.commit);
+    }else printers();
   }else{
     const {library}=await import('./library.mjs');
     await library(params,await publishing);

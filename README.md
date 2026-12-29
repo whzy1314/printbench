@@ -1,6 +1,6 @@
 # PrintBench
 
-PrintBench is a local library for 3D projects: immutable revisions, recorded check evidence, linked multi-part STL and 3MF previews, revision comparison, physical print history, and hash-verified downloads. It does not generate models, run slicers, or control printers. This checkout includes source, tests, a synthetic example and the optional [PrintBench Agent Skill](#printbench-agent-skill). You supply the project library.
+PrintBench is a local library for 3D projects: immutable revisions, recorded check evidence, linked multi-part STL and 3MF previews, revision comparison, model annotations, physical print history, and hash-verified downloads. It does not generate models, run slicers, or control printers. This checkout includes source, tests, a synthetic example and the optional [PrintBench Agent Skill](#printbench-agent-skill). You supply the project library.
 
 ## Run locally
 
@@ -33,11 +33,23 @@ For a trusted private proxy only, opt in with `serve --host bench.example` or se
 
 ### Publish to GHCR
 
-On pushes to `main`, **Test PrintBench** runs all test suites before the shared publisher builds and pushes that exact commit's `linux/amd64` image to `ghcr.io/whzy1314/printbench`, tagged with its full source SHA. Pull requests and other branches do not publish. The package owner must set GHCR visibility to Public separately; CI verifies the SHA tag resolves to the pushed digest and pulls that digest anonymously, checking its platform and revision label.
+A push to `main` starts **Test PrintBench**. CI [determines the version](#software-releases), tests the resulting source, and verifies the Git commit again in a fresh checkout. The publisher builds that exact commit for `linux/amd64` and pushes it to `ghcr.io/whzy1314/printbench`. Pull requests and other branches run tests only.
 
-After verification, CI appends a commit to the existing `deploy/image` branch, which contains only `release.json`: `sourceSha` (40 lowercase hex characters) and `imageDigest` (`sha256:` followed by 64 lowercase hex characters). Only the current `main` SHA can advance the pointer, and reruns of an already-promoted SHA leave it unchanged. Consumers should pull `ghcr.io/whzy1314/printbench@<imageDigest>`, not the mutable tag. Set the repository Actions variable `IMAGE_PROMOTION_PAUSED` to `true` to skip promotion without stopping builds or publishing.
+Every image has a full Git SHA tag and an application version label. A tagged release also gets the matching image tag, such as `ghcr.io/whzy1314/printbench:0.6.0`. Later builds at the same version keep their own SHA tags. CI checks the tags against the digest, pulls by digest anonymously and checks the platform, source SHA and version label. The package owner must set GHCR visibility to Public separately.
 
-Manual **Publish PrintBench image** dispatch on `main` still publishes and reports the SHA tag and digest. It can bootstrap a private package, but does not verify public access or advance `deploy/image`. Neither workflow changes package visibility or deploys anything.
+After verification, CI advances `release.json` on the existing `deploy/image` branch. It contains three fields.
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Shared application, agent skill, chart, Helm appVersion and image version, such as `0.6.0` |
+| `sourceSha` | Full 40-character Git commit built and tested by CI |
+| `imageDigest` | Exact OCI image digest, with the `sha256:` prefix |
+
+Only a build of the current `main` commit can advance the pointer. When CI stamps a version, `sourceSha` is the tested release commit whose parent is that `main` commit. A rerun for the same source leaves it unchanged. The publisher also accepts the previous two-field format when reading an existing pointer.
+
+To deploy the chart and image together, configure the Argo CD ApplicationSet to watch this file. Use `sourceSha` as the Git revision for `charts/printbench` and pin the image to `ghcr.io/whzy1314/printbench:<sourceSha>@<imageDigest>`. Keep private deployment values on their own reviewed revision. Argo CD can follow a new build commit even when its release number stays the same.
+
+Set the repository Actions variable `IMAGE_PROMOTION_PAUSED` to `true` to pause pointer updates while keeping tests and publishing active. Manual **Publish PrintBench image** dispatch on `main` publishes the current SHA tag only. It skips versioning, public verification and promotion.
 
 ### Helm chart
 
@@ -71,19 +83,21 @@ python3 -m printbench.client --url "$management_origin" --anonymous archive "$pr
 python3 -m printbench.client --url "$management_origin" --anonymous restore "$project" --match "$etag"
 ```
 
-Use a new revision ID for append. Set `etag` to the exact quoted value from a fresh `state` for each intended append, archive or restore; do not reuse a stale tag or blindly replay an uncertain write. Ordinary `list`, `get`, `history` and `download` still need neither flag. TLS verification remains mandatory for the hosted CLI.
+Use a new revision ID for append. Set `etag` to the exact quoted value from a fresh `state` for each intended change; do not reuse a stale tag or blindly replay an uncertain write. Ordinary `list`, `get`, `history` and `download` still need neither flag. TLS verification remains mandatory for the hosted CLI.
 
 ### Management protocol and rollback
 
 | Request in writer mode | Effect |
 | --- | --- |
-| `GET /manage/v1/projects/ID/state` | Current revision ID, archive flag and strong state `ETag`; no manifest or artifacts |
+| `GET /manage/v1/projects/ID/state` | Current revision ID, optional recommended revision ID, archive flag and strong state `ETag`; no manifest or artifacts |
 | `PUT /manage/v1/projects/ID` with `If-None-Match: *` | Create with first immutable revision only |
 | Same `PUT` with the last observed `If-Match: "…"` | Append a new immutable revision only |
 | `PUT /manage/v1/projects/ID/revisions/REV/attempts` with the last observed `If-Match` | Append one physical print report and invalidate the previous project ETag for all writes |
+| `PUT /manage/v1/projects/ID/revisions/REV/annotations` with the last observed `If-Match` | Append a model pin. The spec contains a unique `id`, model `file`, `point` as [X,Y,Z] in millimetres and `text` up to 2,000 characters. Send an empty sizes array |
+| `POST /manage/v1/projects/ID/revisions/REV/recommend` or `/unrecommend` with the last observed `If-Match` | Choose one recommended revision or clear that specific recommendation. Send no body |
 | `POST /manage/v1/projects/ID/archive` or `/restore` with `If-Match` | Atomically change visibility without moving the current revision or rewriting history |
 
-The `PUT` frame is `Content-Type: application/octet-stream` with one exact decimal `Content-Length`: 4-byte big-endian JSON byte count, then UTF-8 JSON `{"spec": {...}, "sizes": [...]}`, then full artifact bytes in `spec.artifacts` order (for print reports, use `spec.attachments` order or an empty sizes array if omitted). JSON is limited to 1 MiB and combined artifacts to 64 MiB; malformed framing, unsafe filenames, encodings, duplicate JSON keys, chunked bodies and `Expect` are rejected. The local CLI publication limit is unchanged. State-only requests have no body. A stale precondition returns `412`, missing precondition `428`, duplicate revision or conflicting state `409`. No write is automatically retried. A lost response is ambiguous: re-read state and verify the exact revision, statuses and hashes; never refresh a precondition and replay a stale operation automatically. An archived project is absent from ordinary list, detail, history, revision and download/HEAD paths; the management state endpoint exists for restore. Archiving is not recall of previously downloaded files or a read already in flight. No purge is provided.
+The `PUT` frame is `Content-Type: application/octet-stream` with one exact decimal `Content-Length`: 4-byte big-endian JSON byte count, then UTF-8 JSON `{"spec": {...}, "sizes": [...]}`, then full artifact bytes in `spec.artifacts` order (for print reports, use `spec.attachments` order or an empty sizes array if omitted). Only for conditional revision appends, use a `null` size and omit the corresponding bytes to copy a same-named artifact from the current revision. The server verifies its length and SHA-256 while copying, preserves provenance and enforces the 256 MiB revision limit. A zero size still uploads an empty file. JSON is limited to 1 MiB and combined uploaded bytes to 64 MiB. Malformed framing, unsafe filenames, encodings, duplicate JSON keys, chunked bodies and `Expect` are rejected. The local CLI publication limit is unchanged. Each successful write invalidates the previous project ETag. State-only requests have no body. A stale precondition returns `412`, missing precondition `428`, duplicate revision or conflicting state `409`. No write is automatically retried. A lost response is ambiguous: re-read state and verify the exact revision, statuses and hashes; never refresh a precondition and replay a stale operation automatically. An archived project is absent from ordinary list, detail, history, revision and download/HEAD paths; the management state endpoint exists for restore. Archiving is not recall of previously downloaded files or a read already in flight. No purge is provided.
 
 Reads do not wait for the writer lock: each project is read from one committed index snapshot and its immutable revision files. An overlapping read can finish from its earlier snapshot; requests started after archive commits cannot read the project. A list takes one snapshot per project, not a library-wide transaction. State ETags bind the complete committed index and project ID, including legacy indexes (not rewritten on read).
 
@@ -152,6 +166,8 @@ A supplied PNG or JPEG takes priority. Otherwise, as a card comes into view the 
 
 Open a project to see **Overview**. **Files** has individual downloads, hashes and source paths. **Revisions** shows the timeline and comparison links. **Validation** opens geometry analysis alongside published check evidence. Each tab has a shareable URL.
 
+In a writable library, use **Revisions → Recommend** on the version you would print again. You can switch the recommendation to another revision or choose **Remove recommendation**. The library still opens and downloads the latest revision by default. The project page links to the recommendation, which stays in place when you publish newer work. Recommending a revision leaves its checks and print reports unchanged.
+
 Choose an STL or 3MF with the part selector or open **Parts**. Use the preset views, drag or press the arrow keys to orbit, and press Home to reset. The grid shows millimetres at the current zoom. Wireframe also shows rear edges. Fullscreen appears in supported browsers. Preview verification requires HTTPS or a secure local context such as localhost. Files, notes and reports remain accessible while the preview loads.
 
 With WebGL 2, PrintBench draws all the triangles in an individual STL or 3MF, including every part on a 3MF plate. Three.js uses a depth buffer, requests antialiasing and smooths shading across shallow angles while keeping sharp edges distinct. Without WebGL 2, the browser draws a **Simplified preview** for files over 50,000 triangles. Small features can disappear in that view.
@@ -160,13 +176,23 @@ When a preview has multiple pieces, click one or use **Select piece** to highlig
 
 Piece controls are available in WebGL previews for projects and imports with up to 256 pieces. Each placed 3MF mesh is a piece. For an STL or a single-mesh 3MF, PrintBench separates disconnected shells. Shells sharing a vertex stay together. Revision comparisons keep the original layout.
 
+### Annotate a model
+
+Open an individual STL or 3MF in a writable library with WebGL 2. Choose **Add pin**, then tap a surface or move the crosshair with the arrow keys and press Enter. Enter feedback and choose **Save annotation**. For example, pin a mounting hole and write “Increase the diameter by 0.2 mm, then retest with the same screw.”
+
+Numbered markers follow the camera and remain visible through the model. Select a marker or its note to highlight it. Use **Reset pieces** to return moved or isolated pieces to their original positions before placing pins. Combined assemblies and revision comparisons have no pin controls. The note list for an individual file stays readable without WebGL 2.
+
+Pins are permanent observations on the selected file and revision. A revision can have up to 500 pins across its files. Each stores the original position in millimetres, with 3MF build transforms applied. Anyone with library read access can read them. They stay with the source revision, even when a later revision reuses the file. The `brief` command and `GET /api/projects/ID/revisions/REV/annotations` return the notes and coordinates. If a pin is unreadable, the viewer lists its ID and `brief` includes it in `unavailable_annotations`. Other pins stay available.
+
+### Assemblies and comparisons
+
 Choose **Assembly (all parts)** to preview separate files together at their original coordinates. Files must share an origin. The combined preview can draw up to 50,000 triangles across 50 MiB of files and may simplify dense parts. An unreadable part stops the assembly preview.
 
 Dimensions and printer fit always use the original geometry. Downloads preserve the original files. Browser surface area and mesh checks are limited to 50,000 source triangles.
 
 The viewer reports measured bounds in millimetres. It checks the declared dimensions within 0.1 mm on each axis, including reordered axes. A single part in a multi-part revision may differ from the whole project. Use **Check mesh** for edge, vertex and winding checks. The volume estimate requires one connected, closed, consistently wound shell and assumes no self-intersections. Exact vertex coordinates are used. **Printer fit** checks six axis permutations against the usable build volume you enter. It cannot account for diagonal placement, clearance, supports or slicing. These calculations never change published evidence.
 
-**Download revision ZIP** exports the exact manifest and every listed revision artifact, including recorded source paths, at `/api/projects/ID/revisions/REV/archive.zip`. Print reports and their attachments remain separate. The server checks all sizes and hashes before sending the ZIP. Allow approximately 258 MiB of temporary disk per simultaneous export. Each server accepts two at a time and closes stalled transfers after a 10-second socket write timeout. The Helm chart mounts a 600 MiB temporary volume at `/tmp`.
+**Download revision ZIP** exports the exact manifest and every listed revision artifact, including recorded source paths, at `/api/projects/ID/revisions/REV/archive.zip`. Print reports, attachments, annotations and project recommendations remain separate. The server checks all sizes and hashes before sending the ZIP. Allow approximately 258 MiB of temporary disk per simultaneous export. Each server accepts two at a time and closes stalled transfers after a 10-second socket write timeout. The Helm chart mounts a 600 MiB temporary volume at `/tmp`.
 
 With two or more published revisions, choose **Compare revisions**. Use **From** and **To** to select the pair, or swap the order. **Split** shows both views. Once both models load, **Wipe** lets you drag a divider, and **Overlay** superimposes them in two colors. The model deltas show changes in measured bounds along each axis. The two panes start on the first shared model filename when possible. Select parts independently and rotate or zoom either view to inspect both at the same scale. Parts are centered individually, so their relative assembly positions are not shown.
 
@@ -178,11 +204,13 @@ Choose **New project** in the library or **Import project** in the sidebar. Drop
 
 1. Review the suggested name and ID. Enter a description, revision ID and optional comma-separated tags. List any requirements on separate lines.
 2. Check the measured dimensions beside each STL or 3MF. For multiple models, **Assembly (all parts)** uses their combined bounding box in the original coordinates. Adding or removing models recalculates that size. If the parts use independent origins, pick a model under **Dimension source** or enter the overall size manually. Manual edits persist until you choose a different source.
-3. Choose **Publish project** to send the files and open the saved revision. A new project requires an unused ID. For an existing project, open it and choose **Add revision**. Include the complete file set for that revision. The form carries forward the current name, tags and requirements. Earlier revisions stay available and new validation checks start as unknown.
+3. Choose **Publish project** to send the files and open the saved revision. A new project requires an unused ID. For an existing project, open it and choose **Add revision**. The form starts from the current revision, including its files, name, tags, requirements and declared size. Drop a same-named file to replace it, use **Replace** to pick a replacement, or remove files you no longer need. Review the file and metadata changes before publishing. **Restore** brings back an original file. Only new and changed bytes upload. The server verifies and copies the rest, including the thumbnail if retained. **Files & provenance** links each reused file to its source revision. Earlier revisions stay available and new validation checks start as unknown.
+
+You can publish a description or metadata change without picking files again. Changing the model set recalculates dimensions unless you explicitly chose a source. To keep an existing finished size, choose **Current revision** under **Dimension source**.
 
 Click a filename to preview a part without changing the project size. Choose **Use these dimensions** to apply the previewed size. The form measures supported models even when the file or assembly exceeds the 50 MiB drawing limit, up to the 64 MiB upload limit. For multi-plate 3MF files, measurements include the spacing between plates. Enter the finished object's dimensions yourself if you want those instead. If any model cannot be measured, choose a working model or enter the size manually. STEP files and supporting documents can be included but do not contribute to measurements.
 
-If the project changes while the form is open, review the latest revision before starting again. If the connection fails during publication, check the project history before retrying.
+If another write changes the project, the browser keeps your draft. When the base revision is still current, review the draft and publish again. If someone published a newer revision, start a new draft from that revision. If the connection fails during publication, check the project history before retrying.
 
 Browser publishing uses the existing same-origin management API. It requires HTTPS or a secure loopback context, [anonymous management](#anonymous-management-for-trusted-private-networks-only) on a trusted network, and a route that allows management requests. The browser never requests a management token. In default, bearer and proof modes choose **Prepare project** and **Prepare spec** to preview files locally and generate a spec for the CLI or agent.
 
@@ -190,13 +218,15 @@ The 3MF viewer handles core meshes, components and build transforms in stored or
 
 ## Inspect or restore an exported project
 
-Choose **Import ZIP** to open a PrintBench revision export. The browser checks the flat, uncompressed format, ZIP checksums and artifact SHA-256 values against the included manifest. Verify the source separately. With browser publishing enabled, **Restore project** creates a new project from that one revision, preserving its files, metadata and published checks. Choose an unused project ID. Other revisions and print reports are separate. For larger exports or read-only access, use the displayed spec and local CLI instructions.
+Choose **Import ZIP** to open a PrintBench revision export. The browser checks the flat, uncompressed format, ZIP checksums and artifact SHA-256 values against the included manifest. Verify the source separately. With browser publishing enabled, **Restore project** creates a new project from that one revision, preserving its files, metadata and published checks. Choose an unused project ID. Other revisions, print reports, annotations and recommendations are separate. For larger exports or read-only access, use the displayed spec and local CLI instructions.
 
 ## Record physical print attempts
 
 **Print history** in the sidebar scans projects and their revisions in batches. Use **Load more reports** to continue. The success rate includes only readable reports loaded so far. Choose **Compare** on two reports to see photos, settings and feedback side by side.
 
-Use the CLI to append a report to any visible revision. The project's **Print history** tab shows 20 reports at a time, newest first. Choose **Load older reports** to continue. A damaged report appears under its ID as unreadable alongside healthy reports. Each report has its own ID and UTC recording time. Appending a report changes the project ETag while preserving the current revision, all revision manifests and their published physical checks.
+In a writable library, open the revision you printed and choose **Record print** on **Overview** or **Print history**. Choose **Passed** or **Failed**, add feedback and confirm the printer, material and optional settings. The form starts with the most recent readable settings for that revision. Use **Reuse settings** to select another loaded report or **Start fresh**. **Take photo** requests the camera on supported phones. **Choose files** also accepts existing photos and supporting files. Check attachments before saving. Each saved report is permanent and visible to all library readers. Overview shows the latest physical result separately from the original published checks.
+
+You can also use the CLI to append a report to any visible revision. The project's **Print history** tab shows 20 reports at a time, newest first. Choose **Load older reports** to continue. A damaged report appears under its ID as unreadable alongside healthy reports. Each report has its own ID and UTC recording time. Appending a report changes the project ETag while preserving the current revision, all revision manifests and their published physical checks.
 
 For a disposable library created with the synthetic example above, run:
 
@@ -230,13 +260,13 @@ python3 -m printbench --data "$library" brief "$project" --revision r2
 python3 -m printbench --data "$library" verify
 ```
 
-The first three also work with `python3 -m printbench.client --url "$read_origin"` and return JSON for scripts and agents. `tasks` lists every outstanding check, including missing digital evidence on projects marked **Printed & Passed**. For physical triage, the latest print report takes precedence over the published check when present. An unreadable latest report needs investigation. `diff` compares declared fields, check results, evidence and file hashes. `brief` collects requirements, failed reports, the latest pass, unavailable IDs and follow-up checks. Its `evidence_files` field includes each published check’s evidence filename, byte count and SHA-256. Review the observations before attributing a failure to the design.
+The first three also work with `python3 -m printbench.client --url "$read_origin"` and return JSON for scripts and agents. `tasks` lists every outstanding check, including missing digital evidence on projects marked **Printed & Passed**. For physical triage, the latest print report takes precedence over the published check when present. An unreadable latest report needs investigation. `diff` compares declared fields, check results, evidence and file hashes. `brief` collects requirements, model pins, failed reports, the latest pass, unavailable IDs and follow-up checks. Its `model_files` list includes both STL and 3MF files. Its `evidence_files` field includes each published check’s evidence filename, byte count and SHA-256. Review the observations before attributing a failure to the design.
 
-Run local `verify` on an idle library or restored copy. It takes a shared lock, checks every indexed revision and report including archives, hashes the files and flags unexpected entries. It never repairs or deletes anything. The command reports JSON on stdout and exits nonzero on issues, including a missing or busy library. New writers wait while verification holds the lock. Verification checks consistency with the stored manifests, so keep a separate trusted backup.
+Run local `verify` on an idle library or restored copy. It takes a shared lock, checks every indexed revision, report and annotation including archives, hashes the files and flags unexpected entries. It never repairs or deletes anything. The command reports JSON on stdout and exits nonzero on issues, including a missing or busy library. New writers wait while verification holds the lock. Verification checks consistency with the stored manifests, so keep a separate trusted backup.
 
 ## Back up and restore
 
-The library's `project.json` indexes, `revisions/` and `attempts/` directories, manifests, and artifacts belong together. Back up the **whole library**, separately from this source checkout. Stop or otherwise quiesce all writers before copying. Use a new owned path on trusted backup storage; for example, after setting `backup_dir` to an unused absolute directory path:
+The library's `project.json` indexes, `revisions/`, `attempts/` and `annotations/` directories, manifests, and artifacts belong together. Back up the **whole library**, separately from this source checkout. Stop or otherwise quiesce all writers before copying. Use a new owned path on trusted backup storage; for example, after setting `backup_dir` to an unused absolute directory path:
 
 ```sh
 mkdir -m 700 -- "$backup_dir" && cp -a -- "$library" "$backup_dir/library"
@@ -299,17 +329,44 @@ python3 tools/sync_skill.py --check --zip dist/printbench.zip
 
 ## Software releases
 
-[GitHub Releases](https://github.com/whzy1314/printbench/releases) provides source archives, a standalone Agent Skill ZIP, a Helm chart and SHA-256 checksums for each tagged version. Check **Settings** or run `python3 -m printbench --version` to identify your installation. Software versions are independent of the revision IDs and tags in your project library.
+Check **Settings** for the application version and, on CI images, the first seven characters of the build commit. Run `python3 -m printbench --version` for the local app. Version numbers are independent of revision IDs and tags in your 3D project library.
 
-For maintainers, update `__version__` in `printbench/__init__.py`, run `python3 tools/sync_skill.py`, match both `version` and `appVersion` in the chart, and write `releases/vX.Y.Z.md`. Commit and push the changes. After CI passes, run the following from a clean checkout of the tested commit with Helm, Python, shasum and the GitHub CLI installed.
+### Choosing a version
+
+Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) in commit subjects. For a squash merge, put the prefix in the final squash subject. For an ordinary merge, the original commits count too. Preview the result for committed changes in a full checkout with `python3 tools/version.py`.
+
+| Commit or footer | Change from 0.6.0 |
+| --- | --- |
+| `fix(viewer): align pin markers` | Patch → 0.6.1 |
+| `feat: compare print settings` | Minor → 0.7.0 |
+| `feat(api)!: remove a field` or a `BREAKING CHANGE:` footer | Major → 1.0.0 |
+| `docs:`, `test:`, `ci:`, `chore:` or an unrecognized subject without a breaking change or chart change | Stays at 0.6.0 |
+
+CI looks at all commits since the mainline commit used for the latest reachable release tag. The highest applicable change wins once. A breaking change takes precedence even before 1.0. An explicit app version above the last release already accounts for that merge.
+
+PrintBench ships one chart per software release. Helm [identifies a package by its name and version](https://helm.sh/docs/topics/charts/#charts-and-versioning). A change under `charts/printbench/` triggers at least a patch release even without a conventional prefix. Use `feat(chart):` for new capabilities and `feat(chart)!:` for incompatible chart changes. The app, skill, image version label, Helm `version` and `appVersion` advance together. An unrelated documentation or CI merge only changes the build SHA.
+
+### How CI tags a release
+
+1. CI checks out the exact commit merged into `main` and reads the existing `vX.Y.Z` tags. If the source already declares the new version, CI tests that commit directly. Otherwise it creates a detached child commit that updates just the app and skill versions, Helm metadata and release notes.
+2. A separate job reproduces the tested commit and checks the SHA. It creates the new `vX.Y.Z` tag without moving `main` or overwriting any tag. The workflow token needs permission to create tags and advance `deploy/image`. Branch protection on `main` stays in effect.
+3. The publisher independently reproduces the source from the triggering commit before building the image. A later non-release build can still need the current version stamped into its files. CI retains that build under `build/<main-sha>` and leaves the existing version tag alone.
+4. After image verification, CI advances the [deployment pointer](#publish-to-ghcr) if the triggering commit is still current. [GitHub's workflow token rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) prevent these pushes from starting another build.
+
+For example, a fix after 0.6.0 can produce `v0.6.1` while the version files on `main` still say 0.6.0. Use the release tag to package the chart or skill. Use the deployed `sourceSha` to reproduce the exact running build. A full checkout with `git fetch --tags` is required to preview the next version.
+
+To prepare a specific release in a PR, set `__version__` in `printbench/__init__.py`, run `python3 tools/sync_skill.py`, match both `version` and `appVersion` in `charts/printbench/Chart.yaml`, and write `releases/vX.Y.Z.md`. CI will tag this version without another bump.
+
+### Publishing downloadable packages
+
+[GitHub Releases](https://github.com/whzy1314/printbench/releases) is a separate publishing step. After the main build passes, use a clean checkout of the CI-created tag with Helm, Python, shasum and the GitHub CLI installed.
 
 ```sh
 set -e
 tag=v$(python3 -c 'from printbench import __version__; print(__version__)')
+test "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")"
 out=$(mktemp -d)/assets
 tools/package_release.sh "$tag" "$out"
-git tag -a "$tag" -m "PrintBench $tag"
-git push origin "refs/tags/$tag"
 gh release create "$tag" --verify-tag --title "PrintBench $tag" \
   --notes-file "releases/$tag.md" "$out"/*
 ```

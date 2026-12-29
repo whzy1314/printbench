@@ -89,6 +89,48 @@ class InsightTests(unittest.TestCase):
         self.assertEqual(damaged['pending_checks'], ['slicer','physical'])
         self.assertEqual(damaged['failed_attempts'], [failed])
 
+    def test_brief_lists_stl_and_3mf_models_and_revision_pins(self):
+        (self.source / 'box.3MF').write_bytes(b'3MF fixture')
+        spec = dict(self.spec, revision='r2', artifacts=['box.3MF','lid.stl','proof.txt'])
+        second = self.store.publish(spec, self.source)
+        result = self.cli('brief','box','--revision','r2')
+        self.assertEqual([f['name'] for f in result['model_files']], ['box.3MF','lid.stl'])
+        self.assertEqual(result['model_files'][0]['sha256'], second['artifacts'][0]['sha256'])
+        pin = self.store.annotate('box', 'r2', dict(id='fit', file='box.3MF', point=[1,-2,3.5],
+                                  text='Tight fit'), self.store.state('box')[0])
+        self.assertEqual(self.cli('brief','box','--revision','r2')['annotations'], [pin])
+        self.assertEqual(self.cli('brief','box','--revision','r1')['annotations'], [])
+        self.store.annotate('box','r2',dict(id='damaged', file='lid.stl', point=[0,1,2], text='Other'),
+                            self.store.state('box')[0])
+        (self.store.root/'box/annotations/r2/damaged/manifest.json').write_text('bad')
+        self.store.recommend('box','r1',self.store.state('box')[0])
+        failed = self.store.record_attempt('box', 'r2', dict(self.run_spec, id='first'))
+        result = self.cli('brief','box','--revision','r2')
+        self.assertEqual(result['annotations'], [pin])
+        self.assertEqual(result['failed_attempts'], [failed])
+        self.assertEqual(result['unavailable_annotations'], ['damaged'])
+        self.assertTrue(any('unreadable annotations' in step for step in result['next_steps']))
+        self.assertEqual(result['recommended'], 'r1')
+        self.assertEqual(self.cli('tasks')['tasks'][0]['recommended'], 'r1')
+
+    def test_brief_handles_older_servers_and_rejects_inconsistent_pin_history(self):
+        from printbench.insights import brief
+        from printbench.store import BenchError
+        history = {'revisions': ['r1']}
+        with patch.object(self.store, 'history', return_value=history), patch.object(self.store, 'annotations') as pins:
+            self.assertEqual(brief(self.store, self.first)['annotations'], [])
+            pins.assert_not_called()
+            history['annotation_counts'] = {'r1': '1'}
+            with self.assertRaisesRegex(BenchError, 'counts'):
+                brief(self.store, self.first)
+            history['annotation_counts'] = {'r1': 2}
+            pins.return_value = [{'id': 'missing', 'unavailable': True}]
+            with self.assertRaisesRegex(BenchError, 'list'):
+                brief(self.store, self.first)
+            pins.return_value *= 2
+            with self.assertRaisesRegex(BenchError, 'Repeated'):
+                brief(self.store, self.first)
+
     def test_tasks_keep_published_status_distinct_from_latest_physical_result(self):
         self.assertEqual(self.cli('tasks')['tasks'][0]['pending_checks'], ['slicer','physical'])
         passed = dict.fromkeys(['mesh','slicer','physical'], 'passed')
@@ -115,6 +157,8 @@ class InsightTests(unittest.TestCase):
     def test_read_only_https_matches_local_for_each_command_and_rejects_misrouted_data(self):
         self.store.publish(dict(self.spec, revision='r2', notes='Changed'), self.source)
         self.report('failed')
+        self.store.annotate('box', 'r1', dict(id='fit', file='lid.stl', point=[0,0,0], text='Too tight'),
+                            self.store.state('box')[0])
         cert, key = self.source / 'cert.pem', self.source / 'key.pem'
         subprocess.run(['openssl', 'req', '-new', '-x509', '-nodes', '-newkey', 'rsa:2048',
                         '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-days', '1',

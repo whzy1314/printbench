@@ -102,6 +102,7 @@ function projectCard(p,favorites,toggle,enqueue){
   const digital=`Mesh: ${p.status.mesh} · Slicer: ${p.status.slicer}`;
   tag.title=`Published: ${digital} · Physical: ${p.status.physical}`;
   dimensions.append(el('span',digital,'check-details'));
+  if(p.recommended) dimensions.append(el('span','Recommended · '+p.recommended,'check-details'));
   if(p.latest_attempt){
     const latest='Latest print · '+(p.latest_attempt.result||'unavailable');
     tag.title+='. '+latest;

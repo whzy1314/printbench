@@ -1,5 +1,5 @@
 """Read-only JSON reports for people and agents, shared by both CLIs."""
-from .common import BenchError, identifier, validate_file_entry, validate_spec
+from .common import BenchError, check_annotation, identifier, validate_file_entry, validate_spec
 
 CHECKS = ('mesh', 'slicer', 'physical')
 COMMANDS = ('diff', 'tasks', 'brief')
@@ -95,6 +95,8 @@ def tasks(catalog):
         if outstanding:
             items.append({'project': project['id'], 'revision': project['revision'], 'name': project['name'],
                           'status': project['status'], 'latest_attempt': latest, 'pending_checks': outstanding})
+            if 'recommended' in project:
+                items[-1]['recommended'] = identifier(project['recommended'])
     return {'tasks': items, 'warnings': catalog['warnings']}
 
 
@@ -125,6 +127,32 @@ def reports(reader, project, revision):
 def brief(reader, manifest):
     project, revision = manifest['id'], manifest['revision']
     files = files_by_name(manifest)
+    history = reader.history(project)
+    if (not isinstance(history, dict) or not isinstance(history.get('revisions'), list)
+            or revision not in history['revisions']):
+        raise BenchError('Revision missing from history')
+    recommended = history.get('recommended')
+    if recommended is not None and identifier(recommended) not in history['revisions']:
+        raise BenchError('Invalid recommended revision')
+    # Older servers expose history without pin counts or an annotations endpoint.
+    counts = history.get('annotation_counts', {})
+    count = counts.get(revision, 0) if isinstance(counts, dict) else None
+    if type(count) is not int or count < 0:
+        raise BenchError('Invalid annotation counts')
+    pins = reader.annotations(project, revision) if count else []
+    if not isinstance(pins, list) or len(pins) < count:
+        raise BenchError('Invalid annotation list')
+    annotations, missing_pins, seen = [], [], set()
+    for pin in pins:
+        key = identifier(pin.get('id') if isinstance(pin, dict) else None)
+        if key in seen:
+            raise BenchError('Repeated annotation ID')
+        seen.add(key)
+        if pin == {'id': key, 'unavailable': True}:
+            missing_pins.append(key)
+        else:
+            check_annotation(pin, project, revision, files)
+            annotations.append(pin)
     latest = latest_pass = None
     failed, unavailable = [], []
     for report in reports(reader, project, revision):
@@ -140,6 +168,8 @@ def brief(reader, manifest):
     steps = []
     if unavailable:
         steps.append('Recover unreadable reports before drawing conclusions from the history.')
+    if missing_pins:
+        steps.append('Recover unreadable annotations before acting on model feedback.')
     if failed:
         if latest_pass:
             steps.append(f"Compare failed settings and feedback with passing attempt {latest_pass['id']} before changing the design.")
@@ -149,7 +179,8 @@ def brief(reader, manifest):
     if outstanding:
         steps.append('Collect evidence for outstanding checks: ' + ', '.join(outstanding) + '.')
     return {'project': project, 'revision': revision, 'design': design(manifest),
-            'model_files': [f for f in files.values() if f['name'].lower().endswith('.stl')],
+            'model_files': [f for f in files.values() if f['name'].lower().endswith(('.stl', '.3mf'))],
+            'recommended': recommended, 'annotations': annotations, 'unavailable_annotations': missing_pins,
             'status': manifest['status'], 'evidence': manifest['status_evidence'],
             'evidence_files': {key: files[name] for key, name in manifest['status_evidence'].items()},
             'latest_attempt': latest,

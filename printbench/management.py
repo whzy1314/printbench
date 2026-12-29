@@ -13,13 +13,14 @@ import time
 from typing import cast
 import unicodedata
 
-from .common import BenchError, MAX_FILE, MAX_JSON, VERSION, validate_attempt, validate_spec
+from .common import BenchError, MAX_FILE, MAX_JSON, VERSION, validate_annotation, validate_attempt, validate_spec
 from .protocol import MANAGEMENT_ROOT, MAX_ARTIFACT_BYTES, PREFIX, read_token
 from .server import Handler
 from .store import StateChanged
 
 ID_SEGMENT = r'[a-z0-9][a-z0-9-]{0,63}'
-ROUTE = re.compile(PREFIX + rf'({ID_SEGMENT})(?:/(state|archive|restore)|/revisions/({ID_SEGMENT})/attempts)?')
+ROUTE = re.compile(PREFIX + rf'({ID_SEGMENT})(?:/(state|archive|restore)|/revisions/({ID_SEGMENT})/'
+                   r'(attempts|annotations|recommend|unrecommend))?')
 PROOF_HEADER_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\r\n]*\r\n")
 MAX_BODY = 4 + MAX_JSON + MAX_ARTIFACT_BYTES
 SOCKET_TIMEOUT = 10
@@ -198,7 +199,7 @@ def management_handler(base: type[Handler], store, credential, *, host=None, pro
             self.connection.settimeout(SOCKET_TIMEOUT)
             return chunks
 
-        def upload(self, length, project, *, attempt=False):
+        def upload(self, length, project, action, expected):
             if (length is None or length < 5 or self.header('Content-Type') != 'application/octet-stream'):
                 raise RequestError(400, 'Expected a length-delimited PrintBench upload')
             deadline = time.monotonic() + 60
@@ -210,7 +211,10 @@ def management_handler(base: type[Handler], store, credential, *, host=None, pro
                 if not isinstance(meta, dict) or set(meta) != {'spec', 'sizes'}:
                     raise ValueError('Invalid metadata fields')
                 spec, sizes = meta['spec'], meta['sizes']
-                if attempt:
+                if action == 'annotations':
+                    validate_annotation(spec)
+                    names, text = [], []
+                elif action == 'attempts':
                     validate_attempt(spec)
                     names = spec.get('attachments', [])
                     text = [spec['printer'], spec['material'], spec['feedback']]
@@ -223,15 +227,20 @@ def management_handler(base: type[Handler], store, credential, *, host=None, pro
                 if any(unicodedata.category(c) in ('Cc', 'Cf', 'Cs') and c not in '\t\n\r'
                        for field in text for c in field):
                     raise ValueError('Invalid control character in metadata')
-                if (not isinstance(sizes, list) or len(sizes) != len(names)
-                        or any(type(size) is not int or not 0 <= size <= MAX_FILE for size in sizes)
-                        or sum(sizes) != length - 4 - meta_length):
+                if not isinstance(sizes, list) or len(sizes) != len(names):
+                    raise ValueError('Invalid file count')
+                # Only a conditional revision append may inherit verified current files.
+                if None in sizes and (action is not None or expected == '*'):
+                    raise ValueError('Cannot reuse files for this operation')
+                sent = [size for size in sizes if size is not None]
+                if (any(type(size) is not int or not 0 <= size <= MAX_FILE for size in sent)
+                        or sum(sent) != length - 4 - meta_length):
                     raise ValueError('Invalid file lengths')
             except (ValueError, RecursionError):
                 raise RequestError(400, 'Invalid upload metadata or file lengths') from None
-            if sum(sizes) > MAX_ARTIFACT_BYTES:
+            if sum(sent) > MAX_ARTIFACT_BYTES:
                 raise RequestError(413, 'Total artifacts exceed 64 MiB')
-            return spec, {name:self.take(size, deadline) for name, size in zip(names, sizes)}
+            return spec, {name:None if size is None else self.take(size, deadline) for name, size in zip(names, sizes)}
 
         def manage(self):
             try:
@@ -260,9 +269,8 @@ def management_handler(base: type[Handler], store, credential, *, host=None, pro
                 length = int(raw_length) if raw_length is not None else None
                 if length is not None and length > MAX_BODY:
                     raise RequestError(413, 'Upload too large')
-                project, action, revision = route.groups()
-                if revision is not None:
-                    action = 'attempts'
+                project, action, revision, revision_action = route.groups()
+                action = action or revision_action
                 if proof:
                     if action != 'state' or self.command != 'GET':
                         raise RequestError(403, 'Only the state probe is enabled')
@@ -286,7 +294,8 @@ def management_handler(base: type[Handler], store, credential, *, host=None, pro
                         sys.stderr.flush()
                         return self.denied(**{'X-PrintBench-Retired-Proof-Receipt': receipt})
                     return self.denied()
-                allowed_method = {None: 'PUT', 'attempts': 'PUT', 'state': 'GET', 'archive': 'POST', 'restore': 'POST'}[action]
+                allowed_method = {None: 'PUT', 'attempts': 'PUT', 'annotations': 'PUT', 'state': 'GET',
+                                  'archive': 'POST', 'restore': 'POST', 'recommend':'POST', 'unrecommend':'POST'}[action]
                 if self.command != allowed_method:
                     return self.result(405, {'error': 'Method not allowed'}, Allow=allowed_method)
                 if allowed_method != 'PUT' and length not in (None, 0):
@@ -307,14 +316,19 @@ def management_handler(base: type[Handler], store, credential, *, host=None, pro
                 else:
                     raise RequestError(400, 'Invalid project precondition')
                 if allowed_method == 'PUT':
-                    spec, content = self.upload(length, project, attempt=action == 'attempts')
+                    spec, content = self.upload(length, project, action, expected)
                     self.check_upload_credential()
                     if action == 'attempts':
                         manifest = store._record_attempt(project, revision, spec, content, expected=expected)
+                    elif action == 'annotations':
+                        manifest = store.annotate(project, revision, spec, expected)
                     else:
                         manifest = store._publish(spec, content, 'PrintBench management API', expected=expected)
                     return self.result(201, manifest)
-                version, state = store.set_archived(project, action == 'archive', expected)
+                if action in ('recommend', 'unrecommend'):
+                    version, state = store.recommend(project, revision, expected, remove=action == 'unrecommend')
+                else:
+                    version, state = store.set_archived(project, action == 'archive', expected)
                 return self.result(200, state, ETag=f'"{version}"')
             except RequestError as exc:
                 return self.result(exc.status, {'error': str(exc)})

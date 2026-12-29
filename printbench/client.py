@@ -67,6 +67,15 @@ class HostedReader:
         data, _ = request(self.args, path, limit=16 * MAX_JSON)
         return json.loads(data)
 
+    def history(self, project):
+        data, _ = request(self.args, f'{READ_PREFIX}/{identifier(project)}/history')
+        return json.loads(data)
+
+    def annotations(self, project, revision):
+        path = f'{READ_PREFIX}/{identifier(project)}/revisions/{identifier(revision)}/annotations'
+        data, _ = request(self.args, path, limit=16 * MAX_JSON)
+        return json.loads(data)
+
 
 def upload(args):
     with directory(args.spec.absolute().parent) as source:

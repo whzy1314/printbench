@@ -19,7 +19,7 @@ function tetrahedron(size) {
 
 const longestRevision = 'x'.repeat(64);
 
-function fixture(dir, writable) {
+function fixture(dir, writable, extraEnv={}) {
   const args = ['-m','printbench','--data',join(dir,'library')];
   const write = (name, content) => fs.writeFileSync(join(dir,name),content);
   function record(command, spec) {
@@ -41,15 +41,18 @@ function fixture(dir, writable) {
   const command = ['record-attempt','box','--revision','r2'];
   record(command,{...attempt,id:'first',result:'failed',feedback:'<b>Too tight</b>',attachments:['report.txt','fit.png']});
   record(command,{...attempt,id:'second',result:'passed',feedback:'Fits now'});
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('PRINTBENCH_')));
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('PRINTBENCH_'))),
+    ...extraEnv,
+  };
   if(writable) env.PRINTBENCH_MANAGEMENT_ANONYMOUS='1';
   return spawn('python3',['-u',...args,'serve','--port','0'],{env,stdio:['ignore','pipe','inherit']});
 }
 
-async function workspace(t, writable=false) {
+async function workspace(t, writable=false, extraEnv={}) {
   const dir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'printbench-workspace-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  const server=fixture(dir,writable);
+  const server=fixture(dir,writable,extraEnv);
   t.after(()=>server.kill());
   const [line]=await once(createInterface({input:server.stdout}),'line');
   const {url}=JSON.parse(line);
@@ -62,7 +65,9 @@ async function workspace(t, writable=false) {
   page.on('request',req=>{
     const dest=new URL(req.url());
     const publish=writable && req.method()==='PUT' && /^\/manage\/v1\/projects\/[a-z0-9-]+$/.test(dest.pathname);
-    if((req.method()!=='GET'&&!publish)||dest.origin!==new URL(url).origin)
+    const recommend=writable && req.method()==='POST' &&
+      /^\/manage\/v1\/projects\/[a-z0-9-]+\/revisions\/[a-z0-9-]+\/(un)?recommend$/.test(dest.pathname);
+    if((req.method()!=='GET'&&!publish&&!recommend)||dest.origin!==new URL(url).origin)
       errors.push(req.method()+' '+req.url());
   });
   t.after(()=>assert.deepEqual(errors,[]));
@@ -224,6 +229,33 @@ for n in range(19):
   await visible('Print 18');
   assert.equal(await page.locator('.attempt').count(),21);
   assert.equal(await button('Load older reports').isVisible(),false);
+});
+
+test('recommend a historical revision, follow it, and clear it without moving current', async t=>{
+  const {url,page,button,click,visible,fits}=await workspace(t,true);
+  await page.goto(url+'/?project=box&tab=revisions');
+  await click('Recommend · r2');
+  await button('Remove recommendation · r2').waitFor();
+  assert.equal(await page.getByLabel('Browse revisions').inputValue(),longestRevision);
+  await page.getByRole('link',{name:'Open recommended · r2'}).click();
+  await visible('Recommended revision');
+  assert.equal(await page.getByLabel('Browse revisions').inputValue(),'r2');
+  await page.goto(url);
+  await visible('Recommended · r2');
+  await page.setViewportSize({width:375,height:750});
+  await page.goto(url+'/?project=box&tab=revisions');
+  await fits();
+  const target=url+'/manage/v1/projects/box/revisions/r1/recommend';
+  const response=await page.request.get(url+'/manage/v1/projects/box/state');
+  assert.equal((await page.request.post(target,{headers:{'If-Match':response.headers().etag}})).status(),200);
+  await click('Remove recommendation · r2');
+  await visible('The project changed. Reload to review its revisions.');
+  await page.reload();
+  await click('Remove recommendation · r1');
+  await button('Recommend · r1').waitFor();
+  const history=await (await page.request.get(url+'/api/projects/box/history')).json();
+  assert.equal(history.current,longestRevision);
+  assert.ok(!history.recommended);
 });
 
 test('catalog, generated previews, favorites, assembly, printer fit and ZIP', {timeout:60000}, async t=>{
@@ -542,7 +574,7 @@ test('empty library and inaccessible browser preferences', {timeout:30000}, asyn
   await visible('Drop a PrintBench ZIP here');
 });
 
-test('upload files, preview, publish, and append a complete revision using the original state', {timeout:40000}, async t=>{
+test('upload, publish and append a revision reusing unchanged files under the original state', {timeout:40000}, async t=>{
   const {url,page,dir,click,visible,fits}=await workspace(t,true);
   const writes=[];
   page.on('request',r=>{if(r.method()==='PUT') writes.push(r.headers());});
@@ -586,20 +618,84 @@ test('upload files, preview, publish, and append a complete revision using the o
   assert.deepEqual(await (await page.request.get(base+'/revisions/r1/files/source.step')).body(),Buffer.from([0,255,85]));
   assert.deepEqual(manifest.dimensions_mm,[31,12,8]);
   await page.getByRole('link',{name:'Add revision'}).click();
-  await page.locator('input[type=file]').setInputFiles(join(dir,'box.stl'));
-  await page.locator('canvas[role=img]').waitFor();
+  await page.getByRole('img',{name:/Shelf-bracket.STL/}).waitFor();
+  const review=page.locator('.upload-changes');
+  const change=name=>review.locator('li').filter({hasText:name}).locator('b');
+  assert.equal(await change('Shelf-bracket.STL').innerText(),'Unchanged');
+  assert.equal(await field('Dimension source').inputValue(),'current');
   assert.equal(await field('Project ID').inputValue(),'shelf-bracket');
   assert.equal(await field('Revision ID').inputValue(),'r2');
+  await click('Remove source.step');
+  assert.equal(await change('source.step').innerText(),'Removed');
+  await click('Restore source.step');
+  const next={name:'Shelf bracket.STL',mimeType:'model/stl',buffer:Buffer.from(tetrahedron(25))};
+  await page.locator('input[type=file]').setInputFiles([next,{name:'notes.txt',mimeType:'text/plain',buffer:Buffer.from('New')}]);
+  await page.locator('.archive-project').getByText(/25 × 12 × 8 mm/).waitFor();
+  assert.equal(await change('Shelf-bracket.STL').innerText(),'Modified');
+  assert.equal(await change('source.step').innerText(),'Unchanged');
+  assert.equal(await change('notes.txt').innerText(),'Added');
   assert.equal(await field('X (mm)').inputValue(),'25');
   await field('Description').fill('Second revision');
+  await review.getByText('X',{exact:true}).click();
+  await visible('Before · 31 mm');
+  await visible('After · 25 mm');
   await fits();
   await click('Publish revision');
   await page.waitForURL('**/?project=shelf-bracket&revision=r2');
   assert.match(writes[1]['if-match'],/^"[a-f0-9]{32}"$/);
   assert.equal(writes.length,2);
   assert.deepEqual(await get('/history'),{current:'r2',revisions:['r1','r2']});
-  assert.deepEqual((await get('')).artifacts.map(a=>a.name),['box.stl']);
+  const second=await get('');
+  assert.deepEqual(second.artifacts.map(a=>a.name),['Shelf-bracket.STL','source.step','notes.txt']);
+  assert.equal(second.artifacts[1].sha256,manifest.artifacts[1].sha256);
+  assert.deepEqual(second.dimensions_mm,[25,12,8]);
   assert.deepEqual(await get('/revisions/r1'),manifest);
+});
+
+test('append can publish metadata only and keeps the declared size, requirements and thumbnail',async t=>{
+  const {url,page,dir,click,visible,fits}=await workspace(t,true);
+  const spec={id:'box',name:'Test box',revision:'custom',notes:'Manual dimensions',
+    dimensions_mm:[32.75123456,11,3],artifacts:['box.stl','report.txt','fit.png','source.step'],thumbnail:'fit.png',
+    requirements:['Line one\nLine two'],status:{mesh:'passed'},status_evidence:{mesh:'report.txt'}};
+  const path=join(dir,'custom.json');
+  fs.writeFileSync(join(dir,'source.step'),Buffer.alloc(64*1024));
+  fs.writeFileSync(path,JSON.stringify(spec));
+  execFileSync('python3',['-m','printbench','--data',join(dir,'library'),'publish','--spec',path,'--source',dir]);
+  await page.goto(url+'/?view=import&append=box');
+  await page.getByRole('img',{name:/box.stl/}).waitFor();
+  const review=page.locator('.upload-changes');
+  const x=page.getByLabel('X (mm)');
+  assert.equal(await x.inputValue(),'32.75123456');
+  const open=page.waitForEvent('filechooser');
+  await click('Replace box.stl');
+  await (await open).setFiles(join(dir,'lid.STL'));
+  await page.getByRole('img',{name:/lid.STL/}).waitFor();
+  assert.equal(await x.inputValue(),'11');
+  await click('Remove lid.STL');
+  await click('Restore box.stl');
+  await page.getByRole('img',{name:/box.stl/}).waitFor();
+  assert.equal(await x.inputValue(),'32.75123456');
+  await click('Remove report.txt');
+  await page.locator('input[type=file]').setInputFiles([join(dir,'box.stl'),join(dir,'fit.png')]);
+  await page.getByLabel('Description',{exact:true}).fill('Retain the original dimensions');
+  await page.getByLabel('Tags',{exact:true}).fill('standard');
+  await review.getByText('Tags',{exact:true}).click();
+  await visible('After · standard');
+  assert.deepEqual(await review.locator('li b').allTextContents(),['Unchanged','Removed','Unchanged','Unchanged']);
+  await page.setViewportSize({width:340,height:740});
+  await fits();
+  const sent=page.waitForRequest(r=>r.method()==='PUT');
+  await click('Publish revision');
+  await page.waitForURL('**/?project=box&revision=r5');
+  const length=Number(await (await sent).headerValue('content-length'));
+  assert.ok(length>4 && length<1024, 'Only metadata should be uploaded');
+  const manifest=await (await page.request.get(url+'/api/projects/box')).json();
+  assert.deepEqual(manifest.artifacts.map(a=>a.name),['box.stl','fit.png','source.step']);
+  assert.deepEqual(manifest.dimensions_mm,spec.dimensions_mm);
+  assert.deepEqual(manifest.requirements,spec.requirements);
+  assert.equal(manifest.thumbnail,spec.thumbnail);
+  assert.equal(manifest.status.mesh,'unknown');
+  assert.deepEqual(manifest.status_evidence,{});
 });
 
 test('local file drafts support manual dimensions and never write to a read-only library',async t=>{
@@ -633,7 +729,49 @@ test('a stale revision upload cannot overwrite a concurrent update',async t=>{
   await click('Publish revision');
   assert.equal((await result).status(),412);
   await page.getByRole('alert').filter({hasText:/changed/i}).waitFor();
+  await page.getByText(/Start a new draft from remote/).waitFor();
+  assert.equal(await page.getByLabel('Description',{exact:true}).inputValue(),'Local edit');
   assert.equal((await (await page.request.get(url+'/api/projects/box')).json()).revision,'remote');
+});
+
+test('a recommendation change preserves the draft for explicit resubmission',async t=>{
+  const {url,page,click}=await workspace(t,true);
+  await page.goto(url+'/?view=import&append=box');
+  await page.getByLabel('Description',{exact:true}).fill('Local edit');
+  const management=url+'/manage/v1/projects/box';
+  const response=await page.request.get(management+'/state');
+  await page.request.post(management+'/revisions/r1/recommend',{headers:{'If-Match':response.headers().etag}});
+  await click('Publish revision');
+  await page.getByText(/is still current/).waitFor();
+  assert.equal((await (await page.request.get(url+'/api/projects/box')).json()).revision,longestRevision);
+  await click('Publish revision');
+  await page.waitForURL('**/?project=box&revision=r4');
+  await page.getByText('Local edit',{exact:true}).waitFor();
+  await page.locator('[data-tab=files]').click();
+  await page.getByText('Reused from '+longestRevision,{exact:true}).waitFor();
+});
+
+test('a failed file choice or damaged inherited artifact never drops it from the draft',async t=>{
+  const {url,page,dir,click}=await workspace(t,true);
+  await page.goto(url+'/?view=import&append=box');
+  const picker=page.locator('input[type=file]');
+  const file={name:'report.txt',mimeType:'text/plain',buffer:Buffer.from('Replacement')};
+  await picker.setInputFiles([file,file]);
+  await page.getByRole('alert').filter({hasText:/Duplicate/}).waitFor();
+  const change=page.locator('.upload-changes li b');
+  assert.equal(await change.textContent(),'Unchanged');
+  await page.getByLabel('Description',{exact:true}).fill('Keep this draft');
+  fs.writeFileSync(join(dir,'library','box','revisions',longestRevision,'report.txt'),'damaged');
+  await click('Publish revision');
+  await page.getByRole('alert').filter({hasText:/reused files/}).waitFor();
+  assert.equal(await change.textContent(),'Unchanged');
+  await picker.setInputFiles(file);
+  await change.filter({hasText:'Modified'}).waitFor();
+  await click('Publish revision');
+  await page.waitForURL('**/?project=box&revision=r4');
+  const manifest=await (await page.request.get(url+'/api/projects/box')).json();
+  assert.equal(manifest.notes,'Keep this draft');
+  assert.deepEqual(manifest.artifacts.map(a=>a.name),['report.txt']);
 });
 
 test('verified revision ZIP can restore a new project without overwriting its source',async t=>{
@@ -956,6 +1094,26 @@ test('Settings identifies the running PrintBench software version',async t=>{
   const {url,page}=await workspace(t);
   await page.goto(url+'/?view=settings');
   await page.getByText(/^PrintBench v\d+\.\d+\.\d+$/).waitFor();
+});
+
+test('Settings shows the short commit SHA when valid and falls back when malformed',async t=>{
+  const sha='4017b16'+'a'.repeat(33);
+  const valid=await workspace(t,false,{PRINTBENCH_COMMIT:sha});
+  const caps=await (await valid.page.request.get(valid.url+'/api/capabilities')).json();
+  assert.equal(caps.commit,sha);
+  assert.equal(caps.publish,false);
+  await valid.page.goto(valid.url+'/?view=settings');
+  await valid.page.getByText(/^PrintBench v\d+\.\d+\.\d+ \(4017b16\)$/).waitFor();
+  const invalid=await workspace(t,false,{PRINTBENCH_COMMIT:'4017B16'});
+  const fallbackCaps=await (await invalid.page.request.get(invalid.url+'/api/capabilities')).json();
+  assert.equal('commit' in fallbackCaps,false);
+  await invalid.page.goto(invalid.url+'/?view=settings');
+  await invalid.page.getByText(/^PrintBench v\d+\.\d+\.\d+$/).waitFor();
+  await invalid.page.route('**/api/capabilities',route=>route.fulfill({
+    json:{version:fallbackCaps.version,publish:false,commit:'4017B16'+'a'.repeat(33)},
+  }));
+  await invalid.page.reload();
+  await invalid.page.getByText(/^PrintBench v\d+\.\d+\.\d+$/).waitFor();
 });
 
 test('attachment changes preserve the active preview and manual assembly choice',async t=>{

@@ -270,11 +270,18 @@ export class STLViewer {
     });
     on('pointerup', e=>{
       if (!e.isPrimary) return;
-      if (last && !moved && !this.activePieces?.moving) this.activePieces?.selectAt(e.clientX,e.clientY);
+      if (last && !moved && !this.activePieces?.moving) {
+        if (this.annotations?.editing) this.annotations.place(e.offsetX,e.offsetY);
+        else this.activePieces?.selectAt(e.clientX,e.clientY);
+      }
       last=null;
     });
     on('lostpointercapture', () => { last = null; });
     on('keydown', e => {
+      if (this.annotations?.editing && this.annotations.key(e.key)) {
+        e.preventDefault();
+        return;
+      }
       const moves = {ArrowLeft:[-0.2,0], ArrowRight:[0.2,0], ArrowUp:[0,0.2], ArrowDown:[0,-0.2]};
       if (Object.hasOwn(moves, e.key)) {
         e.preventDefault();
@@ -410,6 +417,7 @@ export class STLViewer {
         ctx.fillText(mesh.triangles.length ? 'Simplified preview · WebGL unavailable' : 'WebGL unavailable',14,42);
       }
     }
+    this.annotations?.draw(drawn && graphics.pinView(mesh),width,viewport);
     if (!overlay) axes(ctx, this.yaw, this.pitch, viewport);
   }
 }
