@@ -99,7 +99,7 @@ jobs:
           if git show-ref --verify --quiet "$ref"; then
             # A non-release build can still need version-stamped files off main.
             ref="refs/tags/build/$GITHUB_SHA"
-            if [[ "$source" == "$main" || "$(git rev-parse "v$VERSION^{commit}")" == "$source" ]]; then
+            if [[ "$source" == "$main" || "$(git rev-parse "refs/tags/v$VERSION^{commit}")" == "$source" ]]; then
               ref=''
             fi
           fi

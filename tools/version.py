@@ -35,12 +35,14 @@ def previous_release():
     for tag in git('tag', '--list', 'v*', '--sort=-version:refname').splitlines():
         if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
             continue
-        ref = 'refs/tags/' + tag
-        if git('show', '-s', '--format=%s', ref + '^{commit}') == 'chore(release): ' + tag:
-            ref += '^'
-        base = git('rev-parse', ref + '^{commit}')
-        if subprocess.run(['git', 'merge-base', '--is-ancestor', base, 'HEAD']).returncode == 0:
-            return tag[1:], base
+        commit = git('rev-parse', 'refs/tags/' + tag + '^{commit}')
+        if subprocess.run(['git', 'merge-base', '--is-ancestor', commit, 'HEAD']).returncode == 0:
+            return tag[1:], commit
+        parent = git('show', '-s', '--format=%P', commit)
+        if (re.fullmatch('[0-9a-f]{40}', parent)
+                and git('show', '-s', '--format=%B', commit) == f'chore(release): {tag}\n\nPrintBench-Source: {parent}'
+                and subprocess.run(['git', 'merge-base', '--is-ancestor', parent, 'HEAD']).returncode == 0):
+            return tag[1:], parent
     raise SystemExit('Fetch the release tags and full Git history before versioning')
 
 
@@ -51,11 +53,14 @@ def plan():
     current = version[1]
     previous, base = previous_release()
     # A newer explicit version already covers this merge.
-    if tuple(map(int, current.split('.'))) > tuple(map(int, previous.split('.'))):
-        return current, previous, current
-    messages = git('log', '-z', '--format=%B', base + '..HEAD').split('\0')
-    chart_diff = git('diff', '--name-only', base, 'HEAD', '--', str(CHART.parent))
-    return current, previous, next_version(previous, messages, chart_changed=bool(chart_diff))
+    target = current
+    if tuple(map(int, current.split('.'))) <= tuple(map(int, previous.split('.'))):
+        messages = git('log', '-z', '--format=%B', base + '..HEAD').split('\0')
+        chart_diff = git('diff', '--name-only', base, 'HEAD', '--', str(CHART.parent))
+        target = next_version(previous, messages, chart_changed=bool(chart_diff))
+    if target != previous and git('tag', '--list', 'v' + target):
+        raise SystemExit(f'Tag v{target} already belongs to a different history')
+    return current, previous, target
 
 
 def prepare(current, previous, version):
@@ -84,7 +89,7 @@ def prepare(current, previous, version):
     # The read-only tests and the publisher independently reproduce the same commit.
     date = git('show', '-s', '--format=%cI', 'HEAD')
     git('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com',
-        'commit', '-m', f'chore(release): v{version}',
+        'commit', '-m', f'chore(release): v{version}', '-m', 'PrintBench-Source: ' + git('rev-parse', 'HEAD'),
         env=dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date))
 
 

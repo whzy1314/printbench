@@ -226,6 +226,11 @@ class ImageDeliveryTests(unittest.TestCase):
             self.assertEqual(explicit, git('rev-parse', 'main'))
             self.assertEqual(first['tagged'], 'true')
             self.assertEqual(git('rev-parse', 'v' + first['version']), explicit)
+            # An annotated release tag refers to a tag object. Compare the underlying commit.
+            git('tag', '-a', '-f', 'v' + first['version'], '-m', 'release', explicit)
+            self.assertEqual(step(identity)['tagged'], 'true')
+            git('tag', '-d', 'v' + first['version'])
+            git('fetch', '-q', '--tags', 'origin')
             git('switch', '-q', 'main')
             git('commit', '--allow-empty', '-qm', 'fix: update feedback')
             git('push', '-q', 'origin', 'main')
