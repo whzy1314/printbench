@@ -1,4 +1,5 @@
 {
-  "sourceSha": "947b04d4c1dc4eb140321bdafcf7c8b85ec78787",
-  "imageDigest": "sha256:af40d3dfadf6880cc03cf602b1080e96f3c7563e0990af22d26604756ddcdc34"
+  "version": "0.6.0",
+  "sourceSha": "1c85d9e58dd887b340ed3fbada237961b90e20d6",
+  "imageDigest": "sha256:16ab16edb99213c5d7fed033ed8721f6bc6d201b121ae64cca9c7282d67d8d02"
 }
