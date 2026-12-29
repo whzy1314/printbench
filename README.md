@@ -47,7 +47,7 @@ After verification, CI advances `release.json` on the existing `deploy/image` br
 
 Only the current `main` commit can advance the pointer. A rerun for the same source leaves it unchanged. The publisher also accepts the previous two-field format when reading an existing pointer.
 
-The homelab Argo CD ApplicationSet watches this file. It deploys the image pinned to `sourceSha` and `imageDigest`. The version is for readers. Updating the image leaves the separately pinned chart source and deployment values alone. To deploy chart template changes, update the chart pin separately through GitOps.
+To deploy the chart and image together, configure the Argo CD ApplicationSet to watch this file. Use `sourceSha` as the Git revision for `charts/printbench` and pin the image to `ghcr.io/whzy1314/printbench:<sourceSha>@<imageDigest>`. Keep private deployment values on their own reviewed revision. Argo CD can follow a new build commit even when its release number stays the same.
 
 Set the repository Actions variable `IMAGE_PROMOTION_PAUSED` to `true` to pause pointer updates while keeping tests and publishing active. Manual **Publish PrintBench image** dispatch on `main` publishes the current SHA tag only. It skips versioning, public verification and promotion.
 
@@ -340,9 +340,11 @@ Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) in co
 | `fix(viewer): align pin markers` | Patch → 0.6.1 |
 | `feat: compare print settings` | Minor → 0.7.0 |
 | `feat(api)!: remove a field` or a `BREAKING CHANGE:` footer | Major → 1.0.0 |
-| `docs:`, `test:`, `ci:`, `chore:` or an unrecognized subject without a breaking change | Stays at 0.6.0 |
+| `docs:`, `test:`, `ci:`, `chore:` or an unrecognized subject without a breaking change or chart change | Stays at 0.6.0 |
 
 CI looks at all commits since the last mainline change to `__version__`. The highest applicable change wins once. A breaking change takes precedence even before 1.0. An explicit version change in a merge already accounts for that merge.
+
+PrintBench ships one chart per software release. Helm [identifies a package by its name and version](https://helm.sh/docs/topics/charts/#charts-and-versioning). A change under `charts/printbench/` triggers at least a patch release even without a conventional prefix. Use `feat(chart):` for new capabilities and `feat(chart)!:` for incompatible chart changes. The app, skill, image version label, Helm `version` and `appVersion` advance together. An unrelated documentation or CI merge only changes the build SHA.
 
 For an automatic bump, CI prepares a release commit with the new app and skill versions, both Helm version fields and a release note. After tests pass, a separate job reproduces the same commit, fast-forwards `main` and creates the matching `vX.Y.Z` tag atomically. The workflow token must be allowed to write those refs. A newer push supersedes a stale run. [GitHub's workflow token rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) let the same run publish the tested commit without starting another push workflow.
 

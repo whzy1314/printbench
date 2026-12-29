@@ -19,7 +19,7 @@ Set `read_origin` to the operator-confirmed HTTPS origin of the hosted library. 
 
 Run `python3 -I -S -B "$skill/scripts" --version` for the client version. Settings shows the server version and, for CI builds, its short Git commit. Choose a separate revision ID such as `r2` when publishing a 3D design. Publishing a design leaves the software release unchanged.
 
-For work on PrintBench itself, `fix:` means patch, `feat:` means minor, and `!` before the subject colon or a `BREAKING CHANGE:` footer means major. The largest change wins once on main. Preserve the prefix on squash merges. The app, skill, Helm chart and image share a version. The deployment pointer also records the exact source SHA and image digest.
+For work on PrintBench itself, `fix:` means patch, `feat:` means minor, and `!` before the subject colon or a `BREAKING CHANGE:` footer means major. Changes to packaged chart files trigger at least a patch release. The largest change wins once on main. Preserve the prefix on squash merges. The app, skill, Helm chart and image share a version. The deployment pointer also records the exact source SHA and image digest.
 
 ## Read and verify
 

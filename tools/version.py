@@ -14,7 +14,7 @@ def git(*args, **kwargs):
     return subprocess.check_output(['git', *args], text=True, **kwargs).rstrip('\n')
 
 
-def next_version(current, messages):
+def next_version(current, messages, *, chart_changed=False):
     major, minor, patch = map(int, current.split('.'))
     types = set()
     for message in messages:
@@ -25,7 +25,7 @@ def next_version(current, messages):
             types.add(header[1].lower())
     if 'feat' in types:
         return f'{major}.{minor + 1}.0'
-    if 'fix' in types:
+    if 'fix' in types or chart_changed:
         return f'{major}.{minor}.{patch + 1}'
     return current
 
@@ -39,7 +39,9 @@ def plan():
     if not base:
         raise SystemExit('No version commit found')
     messages = git('log', '-z', '--format=%B', base + '..HEAD').split('\0')
-    return version[1], next_version(version[1], messages)
+    # Helm packages are identified by name and version, including chart-only fixes.
+    chart_diff = git('diff', '--name-only', base, 'HEAD', '--', str(CHART.parent))
+    return version[1], next_version(version[1], messages, chart_changed=bool(chart_diff))
 
 
 def prepare(current, version):
