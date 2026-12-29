@@ -33,11 +33,23 @@ For a trusted private proxy only, opt in with `serve --host bench.example` or se
 
 ### Publish to GHCR
 
-On pushes to `main`, **Test PrintBench** runs all test suites before the shared publisher builds and pushes that exact commit's `linux/amd64` image to `ghcr.io/whzy1314/printbench`, tagged with its full source SHA. Pull requests and other branches do not publish. The package owner must set GHCR visibility to Public separately; CI verifies the SHA tag resolves to the pushed digest and pulls that digest anonymously, checking its platform and revision label.
+A push to `main` starts **Test PrintBench**. CI [determines the version](#software-releases), tests the resulting source, and verifies the Git commit again in a fresh checkout. The publisher builds that exact commit for `linux/amd64` and pushes it to `ghcr.io/whzy1314/printbench`. Pull requests and other branches run tests only.
 
-After verification, CI appends a commit to the existing `deploy/image` branch, which contains only `release.json`: `sourceSha` (40 lowercase hex characters) and `imageDigest` (`sha256:` followed by 64 lowercase hex characters). Only the current `main` SHA can advance the pointer, and reruns of an already-promoted SHA leave it unchanged. Consumers should pull `ghcr.io/whzy1314/printbench@<imageDigest>`, not the mutable tag. Set the repository Actions variable `IMAGE_PROMOTION_PAUSED` to `true` to skip promotion without stopping builds or publishing.
+Every image has a full Git SHA tag and an application version label. A tagged release also gets the matching image tag, such as `ghcr.io/whzy1314/printbench:0.6.0`. Later builds at the same version keep their own SHA tags. CI checks the tags against the digest, pulls by digest anonymously and checks the platform, source SHA and version label. The package owner must set GHCR visibility to Public separately.
 
-Manual **Publish PrintBench image** dispatch on `main` still publishes and reports the SHA tag and digest. It can bootstrap a private package, but does not verify public access or advance `deploy/image`. Neither workflow changes package visibility or deploys anything.
+After verification, CI advances `release.json` on the existing `deploy/image` branch. It contains three fields.
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Shared application, agent skill, chart, Helm appVersion and image version, such as `0.6.0` |
+| `sourceSha` | Full 40-character Git commit built and tested by CI |
+| `imageDigest` | Exact OCI image digest, with the `sha256:` prefix |
+
+Only the current `main` commit can advance the pointer. A rerun for the same source leaves it unchanged. The publisher also accepts the previous two-field format when reading an existing pointer.
+
+The homelab Argo CD ApplicationSet watches this file. It deploys the image pinned to `sourceSha` and `imageDigest`. The version is for readers. Updating the image leaves the separately pinned chart source and deployment values alone. To deploy chart template changes, update the chart pin separately through GitOps.
+
+Set the repository Actions variable `IMAGE_PROMOTION_PAUSED` to `true` to pause pointer updates while keeping tests and publishing active. Manual **Publish PrintBench image** dispatch on `main` publishes the current SHA tag only. It skips versioning, public verification and promotion.
 
 ### Helm chart
 
@@ -317,17 +329,35 @@ python3 tools/sync_skill.py --check --zip dist/printbench.zip
 
 ## Software releases
 
-[GitHub Releases](https://github.com/whzy1314/printbench/releases) provides source archives, a standalone Agent Skill ZIP, a Helm chart and SHA-256 checksums for each tagged version. Check **Settings** or run `python3 -m printbench --version` to identify your installation. Software versions are independent of the revision IDs and tags in your project library.
+Check **Settings** for the application version and, on CI images, the first seven characters of the build commit. Run `python3 -m printbench --version` for the local app. Version numbers are independent of revision IDs and tags in your 3D project library.
 
-For maintainers, update `__version__` in `printbench/__init__.py`, run `python3 tools/sync_skill.py`, match both `version` and `appVersion` in the chart, and write `releases/vX.Y.Z.md`. Commit and push the changes. After CI passes, run the following from a clean checkout of the tested commit with Helm, Python, shasum and the GitHub CLI installed.
+### Choosing a version
+
+Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) in commit subjects. For a squash merge, put the prefix in the final squash subject. For an ordinary merge, the original commits count too. Preview the result for committed changes in a full checkout with `python3 tools/version.py`.
+
+| Commit or footer | Change from 0.6.0 |
+| --- | --- |
+| `fix(viewer): align pin markers` | Patch → 0.6.1 |
+| `feat: compare print settings` | Minor → 0.7.0 |
+| `feat(api)!: remove a field` or a `BREAKING CHANGE:` footer | Major → 1.0.0 |
+| `docs:`, `test:`, `ci:`, `chore:` or an unrecognized subject without a breaking change | Stays at 0.6.0 |
+
+CI looks at all commits since the last mainline change to `__version__`. The highest applicable change wins once. A breaking change takes precedence even before 1.0. An explicit version change in a merge already accounts for that merge.
+
+For an automatic bump, CI prepares a release commit with the new app and skill versions, both Helm version fields and a release note. After tests pass, a separate job reproduces the same commit, fast-forwards `main` and creates the matching `vX.Y.Z` tag atomically. The workflow token must be allowed to write those refs. A newer push supersedes a stale run. [GitHub's workflow token rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) let the same run publish the tested commit without starting another push workflow.
+
+To prepare a specific release in a PR, set `__version__` in `printbench/__init__.py`, run `python3 tools/sync_skill.py`, match both `version` and `appVersion` in `charts/printbench/Chart.yaml`, and write `releases/vX.Y.Z.md`. CI will tag this version without another bump.
+
+### Publishing downloadable packages
+
+[GitHub Releases](https://github.com/whzy1314/printbench/releases) is a separate publishing step. After the main build passes, use a clean checkout of the CI-created tag with Helm, Python, shasum and the GitHub CLI installed.
 
 ```sh
 set -e
 tag=v$(python3 -c 'from printbench import __version__; print(__version__)')
+test "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")"
 out=$(mktemp -d)/assets
 tools/package_release.sh "$tag" "$out"
-git tag -a "$tag" -m "PrintBench $tag"
-git push origin "refs/tags/$tag"
 gh release create "$tag" --verify-tag --title "PrintBench $tag" \
   --notes-file "releases/$tag.md" "$out"/*
 ```

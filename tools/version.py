@@ -1,0 +1,77 @@
+"""Preview the next PrintBench version, or prepare it in a clean CI checkout."""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+
+APP = Path('printbench/__init__.py')
+SKILL = Path('skills/printbench/scripts') / APP
+CHART = Path('charts/printbench/Chart.yaml')
+
+
+def git(*args, **kwargs):
+    return subprocess.check_output(['git', *args], text=True, **kwargs).rstrip('\n')
+
+
+def next_version(current, messages):
+    major, minor, patch = map(int, current.split('.'))
+    types = set()
+    for message in messages:
+        header = re.match(r'([a-zA-Z]+)(?:\([^()\n]+\))?(!?):[ \t]+\S', message)
+        if (header and header[2]) or re.search(r'^BREAKING[ -]CHANGE:[ \t]+\S', message, re.M):
+            return f'{major + 1}.0.0'
+        if header:
+            types.add(header[1].lower())
+    if 'feat' in types:
+        return f'{major}.{minor + 1}.0'
+    if 'fix' in types:
+        return f'{major}.{minor}.{patch + 1}'
+    return current
+
+
+def plan():
+    version = re.search(r"^__version__ = '([0-9]+\.[0-9]+\.[0-9]+)'$", APP.read_text(), re.M)
+    if not version or git('rev-parse', '--is-shallow-repository') != 'false':
+        raise SystemExit('Expected a semantic app version and full Git history')
+    # A reviewed version change on the mainline already includes its merged commits.
+    base = git('log', '--first-parent', '-1', '-G', '^__version__ =', '--format=%H', '--', str(APP))
+    if not base:
+        raise SystemExit('No version commit found')
+    messages = git('log', '-z', '--format=%B', base + '..HEAD').split('\0')
+    return version[1], next_version(version[1], messages)
+
+
+def prepare(current, version):
+    if git('status', '--porcelain'):
+        raise SystemExit('Prepare versions only in a clean checkout')
+    if APP.read_bytes() != SKILL.read_bytes():
+        raise SystemExit('Run tools/sync_skill.py to synchronize the skill')
+    notes = Path(f'releases/v{version}.md')
+    chart = CHART.read_text()
+    for field in (f'version: {current}', f'appVersion: "{current}"'):
+        if chart.splitlines().count(field) != 1:
+            raise SystemExit('Chart and application versions disagree')
+        chart = chart.replace('\n' + field + '\n', '\n' + field.replace(current, version) + '\n')
+    with notes.open('x') as out:
+        out.write(f'PrintBench v{version}\n\n[Changes since v{current}]'
+                  f'(https://github.com/whzy1314/printbench/compare/v{current}...v{version})\n')
+    APP.write_text(APP.read_text().replace(f"__version__ = '{current}'", f"__version__ = '{version}'"))
+    SKILL.write_bytes(APP.read_bytes())
+    CHART.write_text(chart)
+    git('add', '--', str(APP), str(SKILL), str(CHART), str(notes))
+    # The read-only tests and the publisher independently reproduce the same commit.
+    date = git('show', '-s', '--format=%cI', 'HEAD')
+    git('-c', 'user.name=github-actions[bot]', '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com',
+        'commit', '-m', f'chore(release): v{version}',
+        env=dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--prepare', action='store_true', help='commit the bump locally in a clean CI checkout')
+    args = parser.parse_args()
+    current, version = plan()
+    if args.prepare and current != version:
+        prepare(current, version)
+    print(f'v{current} -> v{version}')

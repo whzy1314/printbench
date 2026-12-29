@@ -3,6 +3,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/nonexistent
 WORKDIR /app
 COPY printbench/*.py ./printbench/
 COPY web/ ./web/
+ARG PRINTBENCH_COMMIT=
+ENV PRINTBENCH_COMMIT="${PRINTBENCH_COMMIT}"
 USER 10001:10001
 STOPSIGNAL SIGINT
 # The mounted filesystem root can contain lost+found, which is not a project.

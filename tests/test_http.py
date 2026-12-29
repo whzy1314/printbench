@@ -3,6 +3,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -23,6 +24,8 @@ class HTTPTests(unittest.TestCase):
         return response.status, dict(response.getheaders()), response.read()
 
     def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('PRINTBENCH_COMMIT', None)
         test_store.StoreTests.setUp(self)
         self.published = self.store.publish(self.spec, self.source)
         self.start(make_server(self.store,0))
@@ -51,6 +54,36 @@ class HTTPTests(unittest.TestCase):
                 if 'host' in options:
                     status, _, data = self.request('/api/capabilities', headers={'Host': 'bench.example'})
                     self.assertEqual(json.loads(data), {'version': __version__, 'publish': True})
+
+    def test_capabilities_build_commit_validation_and_guards(self):
+        sha = '4017b16' + 'a' * 33
+        for value in (None, '', '4017b16', 'a' * 39, 'a' * 41, '4017B16' + 'a' * 33, 'g' * 40,
+                      sha + '\n', ' ' + sha):
+            with self.subTest(commit=value):
+                if value is None:
+                    os.environ.pop('PRINTBENCH_COMMIT', None)
+                else:
+                    os.environ['PRINTBENCH_COMMIT'] = value
+                status, _, data = self.request('/api/capabilities')
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(data), {'version': __version__, 'publish': False})
+        os.environ['PRINTBENCH_COMMIT'] = sha
+        status, _, data = self.request('/api/capabilities')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data), {'version': __version__, 'publish': False, 'commit': sha})
+        with patch('printbench.server.ThreadingHTTPServer',
+                   side_effect=lambda addr, handler: ThreadingHTTPServer(('127.0.0.1', 0), handler)):
+            self.start(make_server(self.store, 0, host='bench.example', anonymous=True))
+        status, _, data = self.request('/api/capabilities')
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data), {'version': __version__, 'publish': False, 'commit': sha})
+        status, _, data = self.request('/api/capabilities', headers={'Host': 'bench.example'})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data), {'version': __version__, 'publish': True, 'commit': sha})
+        self.assertEqual(self.request('/api/capabilities', headers={'Host': 'attacker.example'})[0], 403)
+        dockerfile = (WEB.parent / 'Dockerfile').read_text()
+        self.assertRegex(dockerfile, re.compile(r'^ARG PRINTBENCH_COMMIT(?:=.*)?$', re.M))
+        self.assertRegex(dockerfile, re.compile(r'^ENV\b.*\bPRINTBENCH_COMMIT=', re.M))
 
     def test_api_and_hash_verified_download(self):
         status,headers,data = self.request('/api/projects')

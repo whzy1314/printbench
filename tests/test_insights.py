@@ -109,6 +109,7 @@ class InsightTests(unittest.TestCase):
         self.assertEqual(result['annotations'], [pin])
         self.assertEqual(result['failed_attempts'], [failed])
         self.assertEqual(result['unavailable_annotations'], ['damaged'])
+        self.assertTrue(any('unreadable annotations' in step for step in result['next_steps']))
         self.assertEqual(result['recommended'], 'r1')
         self.assertEqual(self.cli('tasks')['tasks'][0]['recommended'], 'r1')
 

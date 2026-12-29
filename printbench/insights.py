@@ -168,6 +168,8 @@ def brief(reader, manifest):
     steps = []
     if unavailable:
         steps.append('Recover unreadable reports before drawing conclusions from the history.')
+    if missing_pins:
+        steps.append('Recover unreadable annotations before acting on model feedback.')
     if failed:
         if latest_pass:
             steps.append(f"Compare failed settings and feedback with passing attempt {latest_pass['id']} before changing the design.")

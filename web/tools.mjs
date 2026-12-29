@@ -17,7 +17,9 @@ function button(label, glyph, onClick, style) {
   return node;
 }
 
-export function settings(version) {
+const COMMIT = /^[0-9a-f]{40}$/;
+
+export function settings(version, commit) {
   const area = page('Settings', 'Your preferences apply to this browser.');
   function choices(title, description, values, current, save) {
     const group = el('section', undefined, 'panel tool-setting');
@@ -51,7 +53,12 @@ export function settings(version) {
   const profiles = link('Printer profiles', '/?view=printers', 'button');
   profiles.prepend(icon('printer'));
   area.append(profiles);
-  if (version) area.append(el('p', 'PrintBench v' + version, 'muted'));
+  if (typeof version === 'string' && version) {
+    const identity = typeof commit === 'string' && COMMIT.test(commit)
+      ? `PrintBench v${version} (${commit.slice(0, 7)})`
+      : 'PrintBench v' + version;
+    area.append(el('p', identity, 'muted'));
+  }
 }
 
 function saved(key) {

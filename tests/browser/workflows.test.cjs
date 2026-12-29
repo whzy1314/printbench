@@ -19,7 +19,7 @@ function tetrahedron(size) {
 
 const longestRevision = 'x'.repeat(64);
 
-function fixture(dir, writable) {
+function fixture(dir, writable, extraEnv={}) {
   const args = ['-m','printbench','--data',join(dir,'library')];
   const write = (name, content) => fs.writeFileSync(join(dir,name),content);
   function record(command, spec) {
@@ -41,15 +41,18 @@ function fixture(dir, writable) {
   const command = ['record-attempt','box','--revision','r2'];
   record(command,{...attempt,id:'first',result:'failed',feedback:'<b>Too tight</b>',attachments:['report.txt','fit.png']});
   record(command,{...attempt,id:'second',result:'passed',feedback:'Fits now'});
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('PRINTBENCH_')));
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('PRINTBENCH_'))),
+    ...extraEnv,
+  };
   if(writable) env.PRINTBENCH_MANAGEMENT_ANONYMOUS='1';
   return spawn('python3',['-u',...args,'serve','--port','0'],{env,stdio:['ignore','pipe','inherit']});
 }
 
-async function workspace(t, writable=false) {
+async function workspace(t, writable=false, extraEnv={}) {
   const dir=fs.mkdtempSync(join(fs.realpathSync(tmpdir()),'printbench-workspace-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-  const server=fixture(dir,writable);
+  const server=fixture(dir,writable,extraEnv);
   t.after(()=>server.kill());
   const [line]=await once(createInterface({input:server.stdout}),'line');
   const {url}=JSON.parse(line);
@@ -1091,6 +1094,26 @@ test('Settings identifies the running PrintBench software version',async t=>{
   const {url,page}=await workspace(t);
   await page.goto(url+'/?view=settings');
   await page.getByText(/^PrintBench v\d+\.\d+\.\d+$/).waitFor();
+});
+
+test('Settings shows the short commit SHA when valid and falls back when malformed',async t=>{
+  const sha='4017b16'+'a'.repeat(33);
+  const valid=await workspace(t,false,{PRINTBENCH_COMMIT:sha});
+  const caps=await (await valid.page.request.get(valid.url+'/api/capabilities')).json();
+  assert.equal(caps.commit,sha);
+  assert.equal(caps.publish,false);
+  await valid.page.goto(valid.url+'/?view=settings');
+  await valid.page.getByText(/^PrintBench v\d+\.\d+\.\d+ \(4017b16\)$/).waitFor();
+  const invalid=await workspace(t,false,{PRINTBENCH_COMMIT:'4017B16'});
+  const fallbackCaps=await (await invalid.page.request.get(invalid.url+'/api/capabilities')).json();
+  assert.equal('commit' in fallbackCaps,false);
+  await invalid.page.goto(invalid.url+'/?view=settings');
+  await invalid.page.getByText(/^PrintBench v\d+\.\d+\.\d+$/).waitFor();
+  await invalid.page.route('**/api/capabilities',route=>route.fulfill({
+    json:{version:fallbackCaps.version,publish:false,commit:'4017B16'+'a'.repeat(33)},
+  }));
+  await invalid.page.reload();
+  await invalid.page.getByText(/^PrintBench v\d+\.\d+\.\d+$/).waitFor();
 });
 
 test('attachment changes preserve the active preview and manual assembly choice',async t=>{

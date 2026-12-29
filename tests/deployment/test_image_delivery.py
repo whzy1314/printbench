@@ -26,17 +26,25 @@ class ImageDeliveryTests(unittest.TestCase):
                 'PATH': os.environ['PATH'], 'RUNNER_TEMP': tmp, 'GITHUB_OUTPUT': str(output),
                 'GITHUB_SERVER_URL': 'https://example.invalid', 'GITHUB_REPOSITORY': 'whzy1314/printbench',
                 'GITHUB_REF': 'refs/heads/main', 'PUSH_DELETED': 'false',
-                'GITHUB_SHA': SHA, 'IMAGE_DIGEST': DIGEST, 'IMAGE': 'ghcr.io/whzy1314/printbench', **env,
+                'GITHUB_SHA': 'c' * 40, 'SOURCE_SHA': SHA, 'VERSION': '0.6.0', 'TAGGED': 'true',
+                'IMAGE_DIGEST': DIGEST, 'IMAGE': 'ghcr.io/whzy1314/printbench', **env,
             })
             return result, output.read_text() if output.exists() else ''
 
     def test_ci_requires_successful_tests_and_publish(self):
         jobs = workflow('test')['jobs']
         self.assertIn('publish', jobs, 'CI never calls the image publisher')
-        self.assertEqual(jobs['publish']['needs'], 'tests')
+        self.assertEqual(jobs['version']['needs'], 'tests')
+        self.assertEqual(jobs['version']['permissions'], {'contents': 'write'})
+        self.assertEqual(jobs['publish']['needs'], 'version')
+        self.assertEqual(jobs['publish']['with']['source'], '${{ needs.version.outputs.source }}')
+        self.assertEqual(jobs['promote']['steps'][0]['env']['SOURCE_SHA'], '${{ needs.publish.outputs.source }}')
+        build = next(s for s in workflow('publish-image')['jobs']['publish']['steps'] if s.get('id') == 'build')
+        self.assertIn('--build-arg "PRINTBENCH_COMMIT=$SOURCE_SHA"', build['run'])
+        self.assertIn('org.opencontainers.image.version=$VERSION', build['run'])
         self.assertEqual(jobs['publish']['uses'], './.github/workflows/publish-image.yaml')
         self.assertEqual(jobs['promote']['needs'], 'publish')
-        for name in ('publish', 'promote'):
+        for name in ('version', 'publish', 'promote'):
             self.assertIn('success()', jobs[name]['if'])
             self.assertIn("github.event_name == 'push'", jobs[name]['if'])
             self.assertIn("github.ref == 'refs/heads/main'", jobs[name]['if'])
@@ -53,7 +61,7 @@ class ImageDeliveryTests(unittest.TestCase):
         boundary = r'''
           docker() { echo 'Docker reached' >&2; return 99; }
           git() {
-            if [[ "$*" == 'rev-parse HEAD' ]]; then printf '%s\n' "$GITHUB_SHA"; return; fi
+            if [[ "$*" == 'rev-parse HEAD' ]]; then printf '%s\n' "$SOURCE_SHA"; return; fi
             echo 'Promotion reached' >&2; return 99
           }
         '''
@@ -76,24 +84,27 @@ class ImageDeliveryTests(unittest.TestCase):
             local image=ghcr.io/whzy1314/printbench
             case "$1 $2 $3" in
               'buildx imagetools inspect')
-                [[ ${@: -1} == "$image:$GITHUB_SHA" ]] || return 1
-                printf '%s\n' "${TAG_DIGEST:-$IMAGE_DIGEST}" ;;
+                if [[ ${@: -1} == "$image:$SOURCE_SHA" ]]; then
+                  printf '%s\n' "${TAG_DIGEST:-$IMAGE_DIGEST}"
+                elif [[ ${@: -1} == "$image:$VERSION" && "$TAGGED" == true ]]; then
+                  printf '%s\n' "${VERSION_DIGEST:-$IMAGE_DIGEST}"
+                else return 1; fi ;;
               'pull --platform linux/amd64')
                 [[ $4 == "$image@$IMAGE_DIGEST" && -z ${PULL_FAILURE-} ]] || return 1 ;;
               'image inspect --format')
                 [[ $5 == "$image@$IMAGE_DIGEST" ]] || return 1
-                printf '%s %s\n' "${PLATFORM:-linux/amd64}" "${REVISION:-$GITHUB_SHA}" ;;
+                printf '%s %s %s\n' "${PLATFORM:-linux/amd64}" "${REVISION:-$SOURCE_SHA}" "${LABEL:-$VERSION}" ;;
               *) return 99 ;;
             esac
           }
         '''
-        for invalid in ({'TAG_DIGEST': 'mismatch'}, {'PULL_FAILURE': 'true'},
+        for invalid in ({'TAG_DIGEST': 'mismatch'}, {'VERSION_DIGEST': 'mismatch'}, {'LABEL': '0.5.0'}, {'PULL_FAILURE': 'true'},
                         {'PLATFORM': 'linux/arm64'}, {'REVISION': 'different'}):
             with self.subTest(invalid=invalid):
                 result, output = self.run_step(verify['run'], docker, **invalid)
                 self.assertEqual((result.returncode, output), (1, ''), result.stderr)
         result, output = self.run_step(verify['run'], docker)
-        self.assertEqual((result.returncode, output), (0, f'digest={DIGEST}\n'), result.stderr)
+        self.assertEqual((result.returncode, output), (0, f'version=0.6.0\ndigest={DIGEST}\nsource={SHA}\n'), result.stderr)
 
     def test_promotion_fails_closed_and_does_not_rewind(self):
         job = workflow('test')['jobs'].get('promote')
@@ -113,7 +124,7 @@ class ImageDeliveryTests(unittest.TestCase):
               *' commit-tree '*) [[ " $* " == *" -p $base "* ]] || return 1
                 printf '%s\n' "$commit" ;;
               ' ls-remote --exit-code '*' refs/heads/main ')
-                printf '%s\trefs/heads/main\n' "${MAIN_SHA:-$GITHUB_SHA}" ;;
+                printf '%s\trefs/heads/main\n' "${MAIN_SHA:-$SOURCE_SHA}" ;;
               *' push '*)
                 [[ " $* " == *" $commit:refs/heads/deploy/image "* && "$*" != *--force* ]] || return 1
                 printf '%s %s refs/heads/deploy/image %s\n' "$commit" "$commit" "${REMOTE_HEAD:-$base}" |
@@ -128,6 +139,9 @@ class ImageDeliveryTests(unittest.TestCase):
         previous = json.dumps({'sourceSha': 'd' * 40, 'imageDigest': 'sha256:' + 'e' * 64})
         cases = [
             ('happy path', {}, 0, True),
+            ('versioned pointer', {'PREVIOUS': json.dumps(dict(json.loads(previous), version='0.5.0'))}, 0, True),
+            ('invalid previous version', {'PREVIOUS': json.dumps(dict(json.loads(previous), version='0.5'))}, 1, False),
+            ('invalid output version', {'VERSION': 'v1.2'}, 1, False),
             ('older run', {'MAIN_SHA': 'f' * 40}, 0, False),
             ('duplicate SHA even with a different digest',
              {'PREVIOUS': json.dumps({'sourceSha': SHA, 'imageDigest': 'sha256:' + 'f' * 64})}, 0, False),
@@ -144,4 +158,67 @@ class ImageDeliveryTests(unittest.TestCase):
                 lines = [line.removeprefix('PUSH ') for line in result.stdout.splitlines()
                          if line.startswith('PUSH ')]
                 self.assertEqual([json.loads(line) for line in lines],
-                                 [{'sourceSha': SHA, 'imageDigest': DIGEST}] if pushed else [])
+                                 [{'version': '0.6.0', 'sourceSha': SHA, 'imageDigest': DIGEST}] if pushed else [])
+
+    def test_version_job_pushes_tested_commit_once_and_skips_stale_runs(self):
+        jobs = workflow('test')['jobs']
+        prepare = next(s['run'] for s in jobs['tests']['steps'] if s.get('id') == 'version')
+        reproduce, push = [s['run'] for s in jobs['version']['steps'] if 'run' in s]
+        identity = next(s['run'] for s in workflow('publish-image')['jobs']['publish']['steps']
+                        if s.get('id') == 'release')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / 'source'
+            out = root / 'output'
+            env = dict(PATH=os.environ['PATH'], GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                       GITHUB_OUTPUT=str(out), GITHUB_TOKEN='test', GITHUB_REPOSITORY='whzy1314/printbench',
+                       GITHUB_EVENT_NAME='push', GITHUB_REF='refs/heads/main')
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(['git', *args], cwd=repo, env=env, text=True).strip()
+
+            def step(code):
+                out.write_text('')
+                subprocess.run(['bash', '-eo', 'pipefail', '-c', code], cwd=repo, env=env, check=True,
+                               capture_output=True, text=True)
+                return dict(line.split('=', 1) for line in out.read_text().splitlines())
+
+            git('init', '-q', '--bare', '-b', 'main', str(root / 'remote'))
+            git('init', '-qb', 'main')
+            git('remote', 'add', 'origin', str(root / 'remote'))
+            git('config', 'user.name', 'Test')
+            git('config', 'user.email', 'test@example.invalid')
+            for name in ('tools/version.py', 'printbench/__init__.py', 'skills/printbench/scripts/printbench/__init__.py',
+                         'charts/printbench/Chart.yaml'):
+                (repo/name).parent.mkdir(parents=True, exist_ok=True)
+                (repo/name).write_bytes((WORKFLOWS.parents[1]/name).read_bytes())
+            (repo/'releases').mkdir()
+            (repo/'releases/README.md').write_text('Notes')
+            git('add', '.')
+            git('commit', '-qm', 'initial')
+            git('commit', '--allow-empty', '-qm', 'fix: update feedback')
+            git('push', '-q', 'origin', 'main')
+            start = git('rev-parse', 'HEAD')
+            env['GITHUB_SHA'] = start
+            git('switch', '--detach', '-q', start)
+            source = step(prepare)['source']
+            self.assertNotEqual(source, start)
+            git('switch', '--detach', '-q', start)
+            env.update(TESTED_SHA=source, SOURCE_SHA=source)
+            step(reproduce)
+            for _ in range(2):
+                self.assertEqual(step(push), {'source': source})
+                identity_values = step(identity)
+                self.assertEqual(identity_values['tagged'], 'true')
+                tag = 'refs/tags/v' + identity_values['version']
+                for ref in ('refs/heads/main', tag):
+                    self.assertEqual(git('ls-remote', 'origin', ref), source + '\t' + ref)
+            git('commit', '--allow-empty', '-qm', 'docs: updated readme')
+            git('push', '-q', 'origin', 'HEAD:refs/heads/main')
+            newer = git('rev-parse', 'HEAD')
+            env['SOURCE_SHA'] = newer
+            self.assertNotIn('tagged', step(identity))
+            git('switch', '--detach', '-q', source)
+            self.assertEqual(step(push), {})
+            self.assertEqual(git('ls-remote', 'origin', 'refs/heads/main'), newer + '\trefs/heads/main')
