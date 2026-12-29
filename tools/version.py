@@ -30,37 +30,56 @@ def next_version(current, messages, *, chart_changed=False):
     return current
 
 
+def previous_release():
+    # Generated releases are tagged children of main. Only count changes after their parent.
+    for tag in git('tag', '--list', 'v*', '--sort=-version:refname').splitlines():
+        if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
+            continue
+        ref = 'refs/tags/' + tag
+        if git('show', '-s', '--format=%s', ref + '^{commit}') == 'chore(release): ' + tag:
+            ref += '^'
+        base = git('rev-parse', ref + '^{commit}')
+        if subprocess.run(['git', 'merge-base', '--is-ancestor', base, 'HEAD']).returncode == 0:
+            return tag[1:], base
+    raise SystemExit('Fetch the release tags and full Git history before versioning')
+
+
 def plan():
     version = re.search(r"^__version__ = '([0-9]+\.[0-9]+\.[0-9]+)'$", APP.read_text(), re.M)
     if not version or git('rev-parse', '--is-shallow-repository') != 'false':
         raise SystemExit('Expected a semantic app version and full Git history')
-    # A reviewed version change on the mainline already includes its merged commits.
-    base = git('log', '--first-parent', '-1', '-G', '^__version__ =', '--format=%H', '--', str(APP))
-    if not base:
-        raise SystemExit('No version commit found')
+    current = version[1]
+    previous, base = previous_release()
+    # A newer explicit version already covers this merge.
+    if tuple(map(int, current.split('.'))) > tuple(map(int, previous.split('.'))):
+        return current, previous, current
     messages = git('log', '-z', '--format=%B', base + '..HEAD').split('\0')
-    # Helm packages are identified by name and version, including chart-only fixes.
     chart_diff = git('diff', '--name-only', base, 'HEAD', '--', str(CHART.parent))
-    return version[1], next_version(version[1], messages, chart_changed=bool(chart_diff))
+    return current, previous, next_version(previous, messages, chart_changed=bool(chart_diff))
 
 
-def prepare(current, version):
-    if git('status', '--porcelain'):
-        raise SystemExit('Prepare versions only in a clean checkout')
+def prepare(current, previous, version):
+    if git('status', '--porcelain') or git('branch', '--show-current'):
+        raise SystemExit('Prepare versions only in a clean detached checkout')
     if APP.read_bytes() != SKILL.read_bytes():
         raise SystemExit('Run tools/sync_skill.py to synchronize the skill')
     notes = Path(f'releases/v{version}.md')
-    chart = CHART.read_text()
+    chart = CHART.read_text().splitlines(keepends=True)
     for field in (f'version: {current}', f'appVersion: "{current}"'):
-        if chart.splitlines().count(field) != 1:
+        matches = [i for i, line in enumerate(chart) if line.rstrip('\n') == field]
+        if len(matches) != 1:
             raise SystemExit('Chart and application versions disagree')
-        chart = chart.replace('\n' + field + '\n', '\n' + field.replace(current, version) + '\n')
+        i = matches[0]
+        chart[i] = chart[i].replace(current, version)
     with notes.open('x') as out:
-        out.write(f'PrintBench v{version}\n\n[Changes since v{current}]'
-                  f'(https://github.com/whzy1314/printbench/compare/v{current}...v{version})\n')
+        if previous == version:
+            out.write(git('show', f'refs/tags/v{version}:{notes}') + '\n')
+        else:
+            out.write(f'PrintBench v{version}\n\n[Changes since v{previous}]'
+                      f'(https://github.com/whzy1314/printbench/compare/v{previous}...v{version})\n')
     APP.write_text(APP.read_text().replace(f"__version__ = '{current}'", f"__version__ = '{version}'"))
     SKILL.write_bytes(APP.read_bytes())
-    CHART.write_text(chart)
+    CHART.write_text(''.join(chart))
     git('add', '--', str(APP), str(SKILL), str(CHART), str(notes))
     # The read-only tests and the publisher independently reproduce the same commit.
     date = git('show', '-s', '--format=%cI', 'HEAD')
@@ -73,7 +92,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepare', action='store_true', help='commit the bump locally in a clean CI checkout')
     args = parser.parse_args()
-    current, version = plan()
+    current, previous, version = plan()
     if args.prepare and current != version:
-        prepare(current, version)
-    print(f'v{current} -> v{version}')
+        prepare(current, previous, version)
+    print(f'v{previous} -> v{version}')

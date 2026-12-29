@@ -48,7 +48,7 @@ class ImageDeliveryTests(unittest.TestCase):
             self.assertIn('success()', jobs[name]['if'])
             self.assertIn("github.event_name == 'push'", jobs[name]['if'])
             self.assertIn("github.ref == 'refs/heads/main'", jobs[name]['if'])
-        self.assertEqual(jobs['promote']['concurrency']['queue'], 'max')
+        self.assertEqual(workflow('test')['concurrency']['queue'], 'max')
         self.assertIn("vars.IMAGE_PROMOTION_PAUSED != 'true'", jobs['promote']['if'])
         self.assertEqual(workflow('test')['permissions'], {'contents': 'read'})
         self.assertEqual(jobs['publish']['permissions'], {'contents': 'read', 'packages': 'write'})
@@ -124,7 +124,7 @@ class ImageDeliveryTests(unittest.TestCase):
               *' commit-tree '*) [[ " $* " == *" -p $base "* ]] || return 1
                 printf '%s\n' "$commit" ;;
               ' ls-remote --exit-code '*' refs/heads/main ')
-                printf '%s\trefs/heads/main\n' "${MAIN_SHA:-$SOURCE_SHA}" ;;
+                printf '%s\trefs/heads/main\n' "${MAIN_SHA:-$GITHUB_SHA}" ;;
               *' push '*)
                 [[ " $* " == *" $commit:refs/heads/deploy/image "* && "$*" != *--force* ]] || return 1
                 printf '%s %s refs/heads/deploy/image %s\n' "$commit" "$commit" "${REMOTE_HEAD:-$base}" |
@@ -160,7 +160,7 @@ class ImageDeliveryTests(unittest.TestCase):
                 self.assertEqual([json.loads(line) for line in lines],
                                  [{'version': '0.6.0', 'sourceSha': SHA, 'imageDigest': DIGEST}] if pushed else [])
 
-    def test_version_job_pushes_tested_commit_once_and_skips_stale_runs(self):
+    def test_version_job_tags_tested_child_and_never_changes_main(self):
         jobs = workflow('test')['jobs']
         prepare = next(s['run'] for s in jobs['tests']['steps'] if s.get('id') == 'version')
         reproduce, push = [s['run'] for s in jobs['version']['steps'] if 'run' in s]
@@ -171,7 +171,8 @@ class ImageDeliveryTests(unittest.TestCase):
             repo = root / 'source'
             out = root / 'output'
             env = dict(PATH=os.environ['PATH'], GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
-                       GITHUB_OUTPUT=str(out), GITHUB_TOKEN='test', GITHUB_REPOSITORY='whzy1314/printbench',
+                       GITHUB_OUTPUT=str(out), GITHUB_ENV=str(root/'env'), GITHUB_TOKEN='test',
+                       PUSH_DELETED='false', GITHUB_REPOSITORY='whzy1314/printbench',
                        GITHUB_EVENT_NAME='push', GITHUB_REF='refs/heads/main')
             repo.mkdir()
 
@@ -180,8 +181,10 @@ class ImageDeliveryTests(unittest.TestCase):
 
             def step(code):
                 out.write_text('')
-                subprocess.run(['bash', '-eo', 'pipefail', '-c', code], cwd=repo, env=env, check=True,
-                               capture_output=True, text=True)
+                result = subprocess.run(['bash', '-eo', 'pipefail', '-c', code], cwd=repo, env=env,
+                                        capture_output=True, text=True)
+                if result.returncode:
+                    raise AssertionError(result.stderr or 'Step failed')
                 return dict(line.split('=', 1) for line in out.read_text().splitlines())
 
             git('init', '-q', '--bare', '-b', 'main', str(root / 'remote'))
@@ -195,30 +198,53 @@ class ImageDeliveryTests(unittest.TestCase):
                 (repo/name).write_bytes((WORKFLOWS.parents[1]/name).read_bytes())
             (repo/'releases').mkdir()
             (repo/'releases/README.md').write_text('Notes')
+            git('commit', '--allow-empty', '-qm', 'initial')
+            git('tag', 'v0.0.1')
             git('add', '.')
-            git('commit', '-qm', 'initial')
+            git('commit', '-qm', 'feat: explicit version in PR')
+            git('commit', '--allow-empty', '-qm', 'docs: finish release notes')
+            git('push', '-q', 'origin', 'main', '--tags')
+
+            def release():
+                start = git('rev-parse', 'main')
+                env['GITHUB_SHA'] = start
+                git('switch', '--detach', '-q', start)
+                source = step(prepare)['source']
+                git('switch', '--detach', '-q', start)
+                env.update(TESTED_SHA=source, SOURCE_SHA=source)
+                step(reproduce)
+                env['VERSION'] = (root/'env').read_text().splitlines()[-1].split('=')[1]
+                self.assertEqual(step(push), {'source': source})
+                self.assertEqual(git('ls-remote', 'origin', 'refs/heads/main'), start + '\trefs/heads/main')
+                git('switch', '--detach', '-q', start)
+                git('fetch', '-q', '--tags', 'origin')
+                identity_values = step(identity)
+                self.assertEqual(git('rev-parse', 'HEAD'), source)
+                return source, identity_values
+
+            explicit, first = release()
+            self.assertEqual(explicit, git('rev-parse', 'main'))
+            self.assertEqual(first['tagged'], 'true')
+            self.assertEqual(git('rev-parse', 'v' + first['version']), explicit)
+            git('switch', '-q', 'main')
             git('commit', '--allow-empty', '-qm', 'fix: update feedback')
             git('push', '-q', 'origin', 'main')
-            start = git('rev-parse', 'HEAD')
-            env['GITHUB_SHA'] = start
-            git('switch', '--detach', '-q', start)
-            source = step(prepare)['source']
-            self.assertNotEqual(source, start)
-            git('switch', '--detach', '-q', start)
-            env.update(TESTED_SHA=source, SOURCE_SHA=source)
-            step(reproduce)
-            for _ in range(2):
-                self.assertEqual(step(push), {'source': source})
-                identity_values = step(identity)
-                self.assertEqual(identity_values['tagged'], 'true')
-                tag = 'refs/tags/v' + identity_values['version']
-                for ref in ('refs/heads/main', tag):
-                    self.assertEqual(git('ls-remote', 'origin', ref), source + '\t' + ref)
-            git('commit', '--allow-empty', '-qm', 'docs: updated readme')
-            git('push', '-q', 'origin', 'HEAD:refs/heads/main')
-            newer = git('rev-parse', 'HEAD')
-            env['SOURCE_SHA'] = newer
-            self.assertNotIn('tagged', step(identity))
-            git('switch', '--detach', '-q', source)
+            source, values = release()
+            self.assertNotEqual(source, git('rev-parse', 'main'))
+            self.assertEqual(git('rev-parse', source + '^'), git('rev-parse', 'main'))
+            self.assertEqual(values['tagged'], 'true')
+            tag = 'refs/tags/v' + values['version']
+            self.assertEqual(git('ls-remote', 'origin', tag), source + '\t' + tag)
+            self.assertEqual(release(), (source, values))
+            git('switch', '-q', 'main')
+            git('commit', '--allow-empty', '-qm', 'docs: update readme')
+            git('push', '-q', 'origin', 'main')
             self.assertEqual(step(push), {})
-            self.assertEqual(git('ls-remote', 'origin', 'refs/heads/main'), newer + '\trefs/heads/main')
+            newer, docs = release()
+            self.assertEqual(docs, {'version': values['version']})
+            self.assertEqual(git('ls-remote', 'origin', tag), source + '\t' + tag)
+            self.assertEqual(git('rev-parse', 'refs/tags/build/' + env['GITHUB_SHA']), newer)
+            git('switch', '--detach', '-q', 'main')
+            env['SOURCE_SHA'] = 'f' * 40
+            with self.assertRaises(AssertionError):
+                step(identity)

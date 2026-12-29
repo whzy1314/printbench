@@ -45,7 +45,7 @@ After verification, CI advances `release.json` on the existing `deploy/image` br
 | `sourceSha` | Full 40-character Git commit built and tested by CI |
 | `imageDigest` | Exact OCI image digest, with the `sha256:` prefix |
 
-Only the current `main` commit can advance the pointer. A rerun for the same source leaves it unchanged. The publisher also accepts the previous two-field format when reading an existing pointer.
+Only a build of the current `main` commit can advance the pointer. When CI stamps a version, `sourceSha` is the tested release commit whose parent is that `main` commit. A rerun for the same source leaves it unchanged. The publisher also accepts the previous two-field format when reading an existing pointer.
 
 To deploy the chart and image together, configure the Argo CD ApplicationSet to watch this file. Use `sourceSha` as the Git revision for `charts/printbench` and pin the image to `ghcr.io/whzy1314/printbench:<sourceSha>@<imageDigest>`. Keep private deployment values on their own reviewed revision. Argo CD can follow a new build commit even when its release number stays the same.
 
@@ -342,11 +342,18 @@ Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) in co
 | `feat(api)!: remove a field` or a `BREAKING CHANGE:` footer | Major → 1.0.0 |
 | `docs:`, `test:`, `ci:`, `chore:` or an unrecognized subject without a breaking change or chart change | Stays at 0.6.0 |
 
-CI looks at all commits since the last mainline change to `__version__`. The highest applicable change wins once. A breaking change takes precedence even before 1.0. An explicit version change in a merge already accounts for that merge.
+CI looks at all commits since the mainline commit used for the latest reachable release tag. The highest applicable change wins once. A breaking change takes precedence even before 1.0. An explicit app version above the last release already accounts for that merge.
 
 PrintBench ships one chart per software release. Helm [identifies a package by its name and version](https://helm.sh/docs/topics/charts/#charts-and-versioning). A change under `charts/printbench/` triggers at least a patch release even without a conventional prefix. Use `feat(chart):` for new capabilities and `feat(chart)!:` for incompatible chart changes. The app, skill, image version label, Helm `version` and `appVersion` advance together. An unrelated documentation or CI merge only changes the build SHA.
 
-For an automatic bump, CI prepares a release commit with the new app and skill versions, both Helm version fields and a release note. After tests pass, a separate job reproduces the same commit, fast-forwards `main` and creates the matching `vX.Y.Z` tag atomically. The workflow token must be allowed to write those refs. A newer push supersedes a stale run. [GitHub's workflow token rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) let the same run publish the tested commit without starting another push workflow.
+### How CI tags a release
+
+1. CI checks out the exact commit merged into `main` and reads the existing `vX.Y.Z` tags. If the source already declares the new version, CI tests that commit directly. Otherwise it creates a detached child commit that updates just the app and skill versions, Helm metadata and release notes.
+2. A separate job reproduces the tested commit and checks the SHA. It creates the new `vX.Y.Z` tag without moving `main` or overwriting any tag. The workflow token needs permission to create tags and advance `deploy/image`. Branch protection on `main` stays in effect.
+3. The publisher independently reproduces the source from the triggering commit before building the image. A later non-release build can still need the current version stamped into its files. CI retains that build under `build/<main-sha>` and leaves the existing version tag alone.
+4. After image verification, CI advances the [deployment pointer](#publish-to-ghcr) if the triggering commit is still current. [GitHub's workflow token rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) prevent these pushes from starting another build.
+
+For example, a fix after 0.6.0 can produce `v0.6.1` while the version files on `main` still say 0.6.0. Use the release tag to package the chart or skill. Use the deployed `sourceSha` to reproduce the exact running build. A full checkout with `git fetch --tags` is required to preview the next version.
 
 To prepare a specific release in a PR, set `__version__` in `printbench/__init__.py`, run `python3 tools/sync_skill.py`, match both `version` and `appVersion` in `charts/printbench/Chart.yaml`, and write `releases/vX.Y.Z.md`. CI will tag this version without another bump.
 

@@ -3,6 +3,11 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+# Each main run reads the tags written by its predecessor.
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && 'printbench-release' || github.run_id }}
+  queue: max
+
 jobs:
   tests:
     runs-on: ubuntu-24.04
@@ -12,6 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
       - name: Prepare the exact version to test
@@ -55,6 +61,7 @@ jobs:
       success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       github.repository == 'whzy1314/printbench' && !github.event.deleted
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       contents: write
     outputs:
@@ -62,6 +69,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Reproduce the tested commit
@@ -73,7 +81,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 -B tools/version.py --prepare
           test "$(git rev-parse HEAD)" = "$TESTED_SHA"
-      - name: Fast-forward main and tag a version change
+          python3 -B -c 'from printbench import __version__; print("VERSION=" + __version__)' >> "$GITHUB_ENV"
+      - name: Tag the tested source without changing main
         id: commit
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -81,19 +90,25 @@ jobs:
           set -euo pipefail
           source=$(git rev-parse HEAD)
           main=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
-          if [[ "$main" != "$GITHUB_SHA" && "$main" != "$source" ]]; then
+          if [[ "$main" != "$GITHUB_SHA" ]]; then
             echo 'A newer push will handle any unreleased changes.'
             exit 0
           fi
-          if ! git diff --quiet -G '^__version__ =' HEAD^ HEAD -- printbench/__init__.py; then
-            tag=v$(python3 -B -c 'from printbench import __version__; print(__version__)')
-            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          ref="refs/tags/v$VERSION"
+          if git show-ref --verify --quiet "$ref"; then
+            # A non-release build can still need version-stamped files off main.
+            ref="refs/tags/build/$GITHUB_SHA"
+            if [[ "$source" == "$main" || "$(git rev-parse "v$VERSION^{commit}")" == "$source" ]]; then
+              ref=''
+            fi
+          fi
+          if [[ -n "$ref" ]]; then
             basic=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
             echo "::add-mask::$basic"
             export GIT_HEADER="AUTHORIZATION: basic $basic"
             unset GITHUB_TOKEN basic
-            git -c http.followRedirects=false --config-env=http.extraHeader=GIT_HEADER \
-              push --atomic origin "$source:refs/heads/main" "$source:refs/tags/$tag"
+            git -c http.followRedirects=false --config-env=http.extraHeader=GIT_HEADER push origin "$source:$ref"
           fi
           echo "source=$source" >> "$GITHUB_OUTPUT"
 
@@ -116,9 +131,6 @@ jobs:
       github.repository == 'whzy1314/printbench' && !github.event.deleted && vars.IMAGE_PROMOTION_PAUSED != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    concurrency:
-      group: printbench-image-promotion
-      queue: max # An out-of-order older run must not replace an already queued run.
     permissions:
       contents: write
     steps:
@@ -183,7 +195,7 @@ jobs:
           export GIT_HEADER="AUTHORIZATION: basic $basic"
           unset GITHUB_TOKEN basic
           main=$(git ls-remote --exit-code "$remote" refs/heads/main)
-          if [[ "$main" != "$SOURCE_SHA"$'\t'refs/heads/main ]]; then
+          if [[ "$main" != "$GITHUB_SHA"$'\t'refs/heads/main ]]; then
             echo 'A newer main commit is current; skipping promotion.'
             exit 0
           fi
